@@ -6,6 +6,7 @@ mod decorations;
 mod element;
 mod indent;
 mod input;
+mod lines; // (chat)
 mod lsp;
 mod mask_pattern;
 mod mode;

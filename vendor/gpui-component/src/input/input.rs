@@ -297,6 +297,12 @@ impl RenderOnce for Input {
                             .on_action(window.listener_for(&self.state, InputState::outdent_inline))
                             .on_action(window.listener_for(&self.state, InputState::indent_block))
                             .on_action(window.listener_for(&self.state, InputState::outdent_block))
+                            // (chat) Line commands.
+                            .on_action(window.listener_for(&self.state, InputState::move_line_up))
+                            .on_action(window.listener_for(&self.state, InputState::move_line_down))
+                            .on_action(window.listener_for(&self.state, InputState::copy_line_up))
+                            .on_action(window.listener_for(&self.state, InputState::copy_line_down))
+                            .on_action(window.listener_for(&self.state, InputState::toggle_comment))
                     })
                     .on_action(
                         window.listener_for(&self.state, InputState::on_action_toggle_code_actions),

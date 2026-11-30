@@ -61,3 +61,12 @@ pixel of whatever is beside it.
 `actions` is public, so the chat composer (its own text element) can handle
 `SelectLeft`, `SelectRight`, `SelectUp` and `SelectDown`, which the input's
 key bindings dispatch from there.
+
+## `src/input/lines.rs` (new)
+
+Line commands for the code editor, each one replacement so one undo takes it
+back: `MoveLineUp`/`MoveLineDown` (alt-up/down), `CopyLineUp`/`CopyLineDown`
+(alt-shift-up/down) and `ToggleComment` (cmd-/, ctrl-/ elsewhere), with the
+comment style picked from the editor's language. Outside a multi-line code
+editor they pass the key on. The actions are in `state.rs`'s `actions!` with
+their bindings, and `input.rs` wires them up next to indent and outdent.
