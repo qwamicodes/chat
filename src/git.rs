@@ -87,6 +87,10 @@ pub struct Snapshot {
     pub worktrees: Vec<Worktree>,
     /// Changes put aside with `git stash`, newest first.
     pub stashes: Vec<Stash>,
+    /// Local branches, most recently committed to first.
+    pub branches: Vec<String>,
+    /// Remote branches with no local branch of the same name, as `origin/name`.
+    pub remote_branches: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -125,6 +129,20 @@ pub struct Worktree {
     pub path: PathBuf,
     /// The branch checked out, or `None` when detached.
     pub branch: Option<String>,
+}
+/// `for-each-ref --format=%(refname)` over heads and remotes: the local
+/// branches, and the remote ones no local branch shares a name with.
+fn parse_branches(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    let text = String::from_utf8_lossy(bytes);
+    let local: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("refs/heads/")).map(str::to_owned).collect();
+    let remote = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("refs/remotes/"))
+        .filter(|r| !r.ends_with("/HEAD"))
+        .filter(|r| r.split_once('/').is_some_and(|(_, name)| !local.iter().any(|b| b == name)))
+        .map(str::to_owned)
+        .collect();
+    (local, remote)
 }
 /// `worktree list --porcelain`: a record per checkout, separated by blank lines.
 fn parse_worktrees(bytes: &[u8]) -> Vec<Worktree> {
@@ -224,6 +242,14 @@ pub enum Operation {
     StashApply(usize),
     /// Throw a stash away.
     StashDrop(usize),
+    /// Check out a local branch, carrying uncommitted changes along when Git can.
+    Switch(String),
+    /// Check out a remote branch (`origin/name`) as a new local branch tracking it.
+    Track(String),
+    /// Start a new branch at `HEAD` and check it out.
+    CreateBranch(String),
+    /// Delete a local branch; without `force`, Git refuses one not merged yet.
+    DeleteBranch { name: String, force: bool },
 }
 
 fn command(root: &Path) -> Command {
@@ -392,7 +418,10 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let last_commit = last_commit.map(|c| LastCommit { files: commit_files(&root), ..c });
     let worktrees = run(&root, &["worktree", "list", "--porcelain"]).map(|out| parse_worktrees(&out)).unwrap_or_default();
     let stashes = run(&root, &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"]).map(|out| parse_stashes(&out)).unwrap_or_default();
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes })
+    let (branches, remote_branches) = run(&root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"])
+        .map(|out| parse_branches(&out))
+        .unwrap_or_default();
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, branches, remote_branches })
 }
 /// `--numstat -z` records: counts and a path, or counts, nothing, and two paths for a rename.
 fn parse_numstat(bytes: &[u8]) -> Vec<(PathBuf, Option<(u32, u32)>)> {
@@ -979,6 +1008,21 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         }
         Operation::StashDrop(index) => {
             checked(stash_command(root).args(["stash", "drop", "-q"]).arg(format!("stash@{{{index}}}")).output())?;
+        }
+        Operation::Switch(branch) => {
+            checked(command(root).args(["switch", "-q", "--no-guess"]).arg(&branch).output())?;
+        }
+        Operation::Track(remote) => {
+            checked(command(root).args(["switch", "-q", "--track"]).arg(&remote).output())?;
+        }
+        Operation::CreateBranch(name) if name.trim().is_empty() => {
+            return Err("Enter a branch name.".into());
+        }
+        Operation::CreateBranch(name) => {
+            checked(command(root).args(["switch", "-q", "-c"]).arg(name.trim()).output())?;
+        }
+        Operation::DeleteBranch { name, force } => {
+            checked(command(root).args(["branch", "-q", if force { "-D" } else { "-d" }]).arg(&name).output())?;
         }
         Operation::Amend { message, .. } if message.trim().is_empty() => {
             return Err("Enter a commit message.".into());

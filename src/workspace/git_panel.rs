@@ -69,6 +69,9 @@ fn operation_name(operation: &Operation) -> &'static str {
         Operation::StashPop(_) => "Stash pop",
         Operation::StashApply(_) => "Stash apply",
         Operation::StashDrop(_) => "Stash drop",
+        Operation::Switch(_) | Operation::Track(_) => "Switch branch",
+        Operation::CreateBranch(_) => "Create branch",
+        Operation::DeleteBranch { .. } => "Delete branch",
     }
 }
 
@@ -332,6 +335,10 @@ impl Workspace {
                     return;
                 }
                 s.git_snapshots.extend(snapshots);
+                // An open menu built from them, such as the branches, shows what changed.
+                if let Some(menu) = &s.popup {
+                    menu.update(cx, |_, cx| cx.notify());
+                }
                 if let Some((key, diff)) = diff {
                     s.git_diffs.insert(key, diff);
                 }
@@ -352,7 +359,7 @@ impl Workspace {
         })
         .detach();
     }
-    fn git_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
+    pub(super) fn git_operation(&mut self, operation: Operation, cx: &mut Context<Self>) {
         if self.git_busy {
             return;
         }
@@ -372,9 +379,15 @@ impl Workspace {
         });
         self.stash_drop_armed = None;
         self.discard_armed = None;
+        self.branch_delete_armed = None;
         self.git_revision += 1;
         cx.notify();
         let what = operation_name(&operation);
+        // A branch Git won't delete unmerged is armed again, for a forced delete.
+        let deleting = match &operation {
+            Operation::DeleteBranch { name, force: false } => Some(name.clone()),
+            _ => None,
+        };
         let committed = match &operation {
             Operation::Commit(message) | Operation::Amend { message, .. } => Some(message.clone()),
             _ => None,
@@ -390,7 +403,12 @@ impl Workspace {
                 s.git_running = None;
                 s.git_revision += 1;
                 match result {
-                    Err(error) => s.git_failed(folder, what, error, cx),
+                    Err(error) => {
+                        if let Some(name) = deleting.filter(|_| error.contains("not fully merged")) {
+                            s.branch_delete_armed = Some((name, true));
+                        }
+                        s.git_failed(folder, what, error, cx)
+                    }
                     Ok(()) => {
                         if amended {
                             s.amend = false;
@@ -492,6 +510,77 @@ impl Workspace {
 
     /// Which checkout of the folder's repository to show. The thread's agent
     /// moves this when it reports working in another worktree.
+    /// The branch the thread's checkout is on, as a composer button that
+    /// switches it, as in Zed: local branches (each deletable), remote ones to
+    /// track, or a new one named in the search field. It acts on the checkout
+    /// the Changes page shows.
+    pub(super) fn branch_switcher(&self, trigger: impl Fn(String) -> Stateful<Div>, cx: &mut Context<Self>) -> Option<Div> {
+        let snapshot = self.git_snapshot()?;
+        let trigger = trigger(snapshot.branch.clone());
+        Some(self.popover_trigger("branch", trigger, Corner::BottomLeft, 300., Some("Switch or create a branch…"), |s, weak, _| {
+            let Some(snapshot) = s.git_snapshot() else {
+                return Vec::new();
+            };
+            // Not while Git or the agent is at work in the checkout.
+            let working = s.current_thread().is_some_and(|t| t.is_active());
+            let blocked = s.git_busy || working;
+            let mut entries = vec![crate::menu::Entry::Label(if working { "Branches · wait for the agent to finish" } else { "Branches" }.into())];
+            let run = |operation: Operation| {
+                let weak = weak.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+                }
+            };
+            for name in &snapshot.branches {
+                let current = *name == snapshot.branch;
+                let mut item = crate::menu::Item::new(name.clone()).icon(Glyph::Branch).checked(current).disabled(blocked && !current);
+                if !current {
+                    item = item.on_click(run(Operation::Switch(name.clone())));
+                }
+                // Delete: a first click arms it, the next deletes, as with a stash.
+                if !current && !blocked {
+                    item = match &s.branch_delete_armed {
+                        Some((armed, force)) if armed == name => {
+                            let (label, tip) = if *force {
+                                ("Force delete?", "Not merged: click to delete it and its unmerged commits")
+                            } else {
+                                ("Delete?", "Click again to delete this branch")
+                            };
+                            item.armed_action(label, tip, run(Operation::DeleteBranch { name: name.clone(), force: *force }))
+                        }
+                        _ => {
+                            let (weak, name) = (weak.clone(), name.clone());
+                            item.action(IconName::Delete, "Delete branch", move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.branch_delete_armed = Some((name.clone(), false));
+                                    cx.notify();
+                                });
+                            })
+                        }
+                    };
+                }
+                entries.push(crate::menu::Entry::Item(item));
+            }
+            if !snapshot.remote_branches.is_empty() {
+                entries.push(crate::menu::Entry::Label("Remote".into()));
+                for remote in &snapshot.remote_branches {
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(remote.clone()).icon(Glyph::Branch).disabled(blocked).on_click(run(Operation::Track(remote.clone()))),
+                    ));
+                }
+            }
+            let weak = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::from_query("Create branch", move |name, _, cx| {
+                    let _ = weak.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name), cx));
+                })
+                .icon(IconName::Plus)
+                .disabled(blocked),
+            ));
+            entries
+        }, cx))
+    }
+
     fn worktree_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
         let reported = self.current_thread().and_then(|t| t.worktrees.get(folder)).cloned();
         let main = snapshot.worktrees.first().is_none_or(|w| w.path == snapshot.root);

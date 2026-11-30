@@ -380,6 +380,9 @@ pub struct Workspace {
     /// The thread, by id, a first click on its delete button armed; a second
     /// click deletes it.
     thread_delete_armed: Option<usize>,
+    /// The branch a first click on its delete button armed, and whether the
+    /// next click forces it: Git refused it as not merged.
+    branch_delete_armed: Option<(String, bool)>,
     /// The section, staged or not, a first click on Discard all armed; a
     /// second click discards.
     discard_armed: Option<bool>,
@@ -648,6 +651,7 @@ impl Workspace {
             git_running: None,
             stash_drop_armed: None,
             thread_delete_armed: None,
+            branch_delete_armed: None,
             discard_armed: None,
             amend: false,
             amend_drop: HashSet::new(),
@@ -2169,6 +2173,7 @@ impl Workspace {
         menu.update(cx, |m, cx| m.focus(window, cx));
         cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
             s.popup = None;
+            s.branch_delete_armed = None;
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
             if s.main_window.is_some_and(|main| main != window.window_handle()) {

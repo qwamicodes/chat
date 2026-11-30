@@ -15,6 +15,7 @@ use gpui_component::{
 use std::rc::Rc;
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+type QueryHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 pub struct Item {
     label: SharedString,
@@ -32,6 +33,19 @@ pub struct Item {
     dot: Option<u32>,
     /// Entries shown beside this one when it's highlighted.
     submenu: Option<Builder>,
+    /// Shown only while searching, labelled with what was typed, which it is handed.
+    query: Option<QueryHandler>,
+    /// A small button at the row's end, such as delete; the menu stays open.
+    action: Option<Action>,
+}
+
+/// A row's own button: an icon shown while the row is highlighted, or a
+/// warning label shown always, for a second click that confirms.
+struct Action {
+    icon: Option<IconName>,
+    label: Option<SharedString>,
+    tip: SharedString,
+    handler: Handler,
 }
 impl Item {
     pub fn new(label: impl Into<SharedString>) -> Self {
@@ -48,7 +62,27 @@ impl Item {
             handler: None,
             dot: None,
             submenu: None,
+            query: None,
+            action: None,
         }
+    }
+    /// A button at the row's end, shown on hover, that acts without picking the row.
+    pub fn action(mut self, icon: IconName, tip: impl Into<SharedString>, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.action = Some(Action { icon: Some(icon), label: None, tip: tip.into(), handler: Rc::new(f) });
+        self
+    }
+    /// The same, as a red label always showing: an action armed and waiting to be confirmed.
+    pub fn armed_action(mut self, label: impl Into<SharedString>, tip: impl Into<SharedString>, f: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.action = Some(Action { icon: None, label: Some(label.into()), tip: tip.into(), handler: Rc::new(f) });
+        self
+    }
+    /// An item that acts on the search text, such as "Create branch “x”":
+    /// hidden until something is typed, and when an item is labelled exactly
+    /// that. `label` is the start of its label; the typed text follows.
+    pub fn from_query(label: impl Into<SharedString>, f: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        let mut item = Self::new(label);
+        item.query = Some(Rc::new(f));
+        item
     }
     pub fn dot(mut self, color: u32) -> Self {
         self.dot = Some(color);
@@ -199,16 +233,26 @@ impl Menu {
     /// While searching, show only matching items, without section chrome.
     fn visible(&self, cx: &App) -> Vec<Entry> {
         let entries = (self.build)(cx);
-        let query = self
-            .search
-            .as_ref()
-            .map(|s| s.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
+        let typed = self.search.as_ref().map(|s| s.read(cx).value().trim().to_string()).unwrap_or_default();
+        let query = typed.to_lowercase();
+        let is_query = |e: &Entry| matches!(e, Entry::Item(i) if i.query.is_some());
         if query.is_empty() {
-            return entries;
+            return entries.into_iter().filter(|e| !is_query(e)).collect();
         }
+        let exact = entries.iter().any(|e| matches!(e, Entry::Item(i) if i.query.is_none() && i.label.to_lowercase() == query));
         entries
             .into_iter()
+            .filter_map(|e| match e {
+                // Labelled with what was typed, and handed it when picked.
+                Entry::Item(mut i) if i.query.is_some() => (!exact).then(|| {
+                    let act = i.query.take().unwrap();
+                    let text = typed.clone();
+                    i.label = format!("{} “{typed}”", i.label).into();
+                    i.handler = Some(Rc::new(move |w, cx| act(text.clone(), w, cx)));
+                    Entry::Item(i)
+                }),
+                e => Some(e),
+            })
             .filter(|e| match e {
                 Entry::Item(i) => {
                     i.label.to_lowercase().contains(&query)
@@ -472,6 +516,36 @@ impl Render for Menu {
                                     .text_size(px(crate::theme::scaled_ui(12.)))
                                     .text_color(rgb(colors.muted))
                                     .child(d),
+                            )
+                        })
+                        .when_some(item.action.filter(|a| a.label.is_some() || highlighted), |s, action| {
+                            let handler = action.handler.clone();
+                            let tip = action.tip.clone();
+                            s.child(
+                                div()
+                                    .id(("menu-action", i))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .h(px(20.))
+                                    .px(px(4.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(crate::theme::scaled_ui(12.)))
+                                    .text_color(rgb(if action.label.is_some() { colors.red } else { colors.muted }))
+                                    .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.red)))
+                                    .map(|s| match (action.label, action.icon) {
+                                        (Some(label), _) => s.child(label),
+                                        (None, Some(icon)) => s.child(Icon::new(icon).size(px(13.))),
+                                        (None, None) => s,
+                                    })
+                                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                                    .on_click(cx.listener(move |_, _, w, cx| {
+                                        // Not the row's own click, and the menu stays open to show what changed.
+                                        cx.stop_propagation();
+                                        handler(w, cx);
+                                        cx.notify();
+                                    })),
                             )
                         })
                         .when(has_sub, |s| {

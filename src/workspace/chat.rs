@@ -1135,6 +1135,7 @@ impl Workspace {
             ))
         };
         let mode = setting(Role::Mode, "mode", "mode-button", Glyph::ShieldCheck.into(), Corner::BottomLeft, "How much the agent may do before asking", true, cx);
+        let branch = self.branch_switcher(|name| option(colors, "branch-button", Glyph::Branch, name, "Switch branch"), cx);
         let model = setting(Role::Model, "model", "model-button", Glyph::Sparkle.into(), Corner::BottomRight, "Model", false, cx);
         // Effort is a scale, so it gets a slider rather than a list.
         let effort = thread.settings.iter().find(|s| s.role == Role::Effort).map(|setting| {
@@ -1226,6 +1227,7 @@ impl Workspace {
                     .px(px(8.))
                     .gap(px(2.))
                     .children(mode)
+                    .children(branch)
                     .when(thread.session.is_some() && !thread.ready, |s| {
                         s.child(row().px(px(7.)).gap(px(6.)).text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.quiet)).child(spinner(colors)).child("Connecting…"))
                     })
