@@ -752,9 +752,20 @@ impl Workspace {
                     ThreadState::Idle => "Idle",
                 }
             );
+            // Delete waits on hover; the first click arms it, the second deletes,
+            // as with dropping a stash.
+            let id = t.id;
+            let armed = self.thread_delete_armed == Some(id);
+            let group = SharedString::from(format!("thread-row-{id}"));
+            let delete_tip = match (armed, t.state.busy()) {
+                (true, _) => "Click again to delete this thread for good",
+                (false, true) => "Delete this thread (stops its agent)",
+                (false, false) => "Delete this thread",
+            };
             list = list.child(
                 row()
                     .id(("thread", i))
+                    .group(group.clone())
                     .h(px(30.))
                     .mx_1()
                     .px_2()
@@ -763,9 +774,31 @@ impl Workspace {
                     .cursor_pointer()
                     .when(active, |s| s.bg(rgb(colors.selected)))
                     .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                    .when(stale, |s| s.opacity(0.5))
+                    .when(stale && !armed, |s| s.opacity(0.5))
                     .child(row().w(px(14.)).flex_shrink_0().justify_center().child(state_mark(colors, t.state, t.unread)))
                     .child(one_line(t.title.clone(), 18.).flex_1().min_w_0())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .when(!armed, |s| s.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            .child(
+                                Button::new(("thread-delete", id))
+                                    .ghost()
+                                    .xsmall()
+                                    .map(|b| if armed { b.label("Delete?").danger() } else { b.icon(IconName::Delete) })
+                                    .tooltip(delete_tip)
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        // The row underneath would select the thread too.
+                                        cx.stop_propagation();
+                                        if s.thread_delete_armed == Some(id) {
+                                            s.delete_thread(id, cx);
+                                        } else {
+                                            s.thread_delete_armed = Some(id);
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |s, _, _, cx| s.select_thread(i, cx))),
             );

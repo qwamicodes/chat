@@ -377,6 +377,9 @@ pub struct Workspace {
     git_running: Option<GitRunning>,
     /// The stash a first click on Drop armed; a second click drops it.
     stash_drop_armed: Option<usize>,
+    /// The thread, by id, a first click on its delete button armed; a second
+    /// click deletes it.
+    thread_delete_armed: Option<usize>,
     /// The section, staged or not, a first click on Discard all armed; a
     /// second click discards.
     discard_armed: Option<bool>,
@@ -644,6 +647,7 @@ impl Workspace {
             written_commit_message: None,
             git_running: None,
             stash_drop_armed: None,
+            thread_delete_armed: None,
             discard_armed: None,
             amend: false,
             amend_drop: HashSet::new(),
@@ -912,6 +916,7 @@ impl Workspace {
 
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
+        self.thread_delete_armed = None;
         let id = self.current_project().threads.get(index).map(|t| t.id);
         if id != self.draft_owner {
             self.stash_draft(cx);
@@ -957,6 +962,53 @@ impl Workspace {
         thread.picks = self.starting_picks(self.project, thread.agent);
         self.projects[self.project].threads.insert(0, thread);
         self.select_thread(0, cx);
+    }
+    /// Delete a thread of the current project for good: its agent is
+    /// stopped and its transcript leaves the store on the next save. Usage
+    /// stats keep its turns; worktrees and files it touched stay on disk.
+    fn delete_thread(&mut self, id: usize, cx: &mut Context<Self>) {
+        self.thread_delete_armed = None;
+        let Some(index) = self.current_project().threads.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let showing = self.thread == index;
+        // Its draft goes with it, so switching away doesn't stash it again.
+        if self.draft_owner == Some(id) {
+            self.draft_owner = None;
+            self.restore_draft = true;
+        }
+        // Dropping the thread drops its session, which stops its agent.
+        drop(self.projects[self.project].threads.remove(index));
+        crate::notify::withdraw(id);
+        self.live.retain(|l| *l != id);
+        self.drafts.remove(&id);
+        self.git_picks.retain(|(thread, _), _| *thread != Some(id));
+        self.open_tools.retain(|(thread, _)| *thread != id);
+        self.open_summaries.retain(|(thread, _)| *thread != id);
+        self.thought_selection.retain(|(thread, _), _| *thread != id);
+        self.ask_inputs.retain(|(thread, _, _), _| *thread != id);
+        self.ask_errors.retain(|(thread, _), _| *thread != id);
+        if self.ask_cursor.is_some_and(|(thread, ..)| thread == id) {
+            self.ask_cursor = None;
+        }
+        for view in self.views.values_mut() {
+            if view.thread == Some(id) {
+                view.thread = None;
+            }
+        }
+        let len = self.current_project().threads.len();
+        if showing {
+            // The one below takes its place, else the one above; none left, a fresh one.
+            if len == 0 {
+                self.start_thread(cx);
+            } else {
+                self.select_thread(index.min(len - 1), cx);
+            }
+        } else if self.thread > index {
+            self.thread -= 1;
+        }
+        self.save_soon(cx);
+        cx.notify();
     }
     fn new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
         self.start_thread(cx);
