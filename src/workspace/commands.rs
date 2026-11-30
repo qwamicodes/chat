@@ -21,7 +21,7 @@ impl Workspace {
     }
 
     /// The agent's commands and the app's own that start with what's typed.
-    fn command_matches(&self, window: &Window, cx: &App) -> Vec<(String, String)> {
+    pub(super) fn command_matches(&self, window: &Window, cx: &App) -> Vec<(String, String)> {
         let input = self.composer.read(cx);
         if self.commands_dismissed
             || self.popup.is_some()

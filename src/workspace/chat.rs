@@ -1051,6 +1051,51 @@ impl Workspace {
     }
 
     /// What a finished turn left behind, with the way into reviewing it.
+/// What of a thread's changes is still uncommitted, as the Changes page
+    /// counts it: the files it touched (seen by its turn snapshots, so edits
+    /// made any way, and as its agent reported them) that Git still sees
+    /// changed. Reverted or committed, they no longer count. `None` when
+    /// nothing is left, or the files it touched are still being read.
+    fn thread_uncommitted(&self, thread: &Thread, cx: &mut Context<Self>) -> Option<(usize, usize, usize)> {
+        let mut touched: HashSet<PathBuf> = thread.changes().into_iter().map(|c| c.path).collect();
+        for block in &thread.blocks {
+            let Block::TurnEnded { changes: Some(c), .. } = block else { continue };
+            match self.turn_files(c, cx) {
+                Some(Ok(files)) => touched.extend(files.into_iter().map(|(f, _)| c.root.join(f))),
+                Some(Err(_)) => {}
+                None => return None,
+            }
+        }
+        if touched.is_empty() {
+            return None;
+        }
+        let (mut files, mut adds, mut dels) = (0, 0, 0);
+        let mut seen = false;
+        // A checkout can be read under more than one name: each file counts once.
+        let mut counted: HashSet<PathBuf> = HashSet::new();
+        for snapshot in self.git_snapshots.values().filter_map(|s| s.as_ref().ok()) {
+            seen = true;
+            for entry in &snapshot.entries {
+                let path = snapshot.root.join(&entry.path);
+                if !touched.contains(&path) || !counted.insert(path) {
+                    continue;
+                }
+                files += 1;
+                for (a, d) in [entry.staged_stat, entry.unstaged_stat].into_iter().flatten() {
+                    adds += a as usize;
+                    dels += d as usize;
+                }
+            }
+        }
+        // Outside Git there's no status to check: what the agent reported.
+        if !seen {
+            let changes = thread.changes();
+            let (a, d) = changes.iter().fold((0, 0), |(a, d), c| (a + c.adds, d + c.dels));
+            (files, adds, dels) = (changes.len(), a, d);
+        }
+        (files > 0).then_some((files, adds, dels))
+    }
+
     fn changes_card(&self, colors: Palette, files: usize, adds: usize, dels: usize, cx: &mut Context<Self>) -> Div {
         card(colors).mt_2().child(
             row()
@@ -1216,6 +1261,8 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            // A `%` message: the branch it will run on.
+            .children(self.branch_prompt_chip(colors, cx))
             .child(
                 div().key_context("Composer").flex_1().px(px(14.)).pt(px(12.)).pb(px(6.)).child(
                     self.composer.clone(),
@@ -1322,8 +1369,13 @@ impl Workspace {
             }
             list = list.child(match block {
                 Block::User(message) => self.user_block(colors, thread.id, i, message, now, &on_link),
-                Block::TurnEnded { at, worked_ms } => {
-                    row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))))
+                Block::TurnEnded { at, worked_ms, changes } => {
+                    let ended = row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))));
+                    // What the turn changed, when its checkpoints say.
+                    match changes.as_ref().and_then(|c| self.turn_card(colors, c, cx)) {
+                        Some(card) => col().child(card).child(ended),
+                        None => ended,
+                    }
                 }
                 Block::Text(text) => div().py(px(5.)).child(md::render(
                     SharedString::from(format!("md-{}-{i}", thread.id)),
@@ -1382,12 +1434,10 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(problem.clone())),
             );
         }
-        if thread.state == ThreadState::Done {
-            let changes = thread.changes();
-            if !changes.is_empty() {
-                let (adds, dels) = changes.iter().fold((0, 0), |(a, d), c| (a + c.adds, d + c.dels));
-                list = list.child(self.changes_card(colors, changes.len(), adds, dels, cx));
-            }
+        if thread.state == ThreadState::Done
+            && let Some((files, adds, dels)) = self.thread_uncommitted(thread, cx)
+        {
+            list = list.child(self.changes_card(colors, files, adds, dels, cx));
         }
         let transcript = if thread.blocks.is_empty() && thread.problem.is_none() {
             col()

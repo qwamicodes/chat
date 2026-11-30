@@ -554,7 +554,7 @@ fn backfill_turns(tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
         let mut turns = Vec::new();
         let mut start = 0;
         for (i, block) in blocks.iter().enumerate() {
-            let Block::TurnEnded { at, worked_ms } = block else { continue };
+            let Block::TurnEnded { at, worked_ms, .. } = block else { continue };
             let turn = &blocks[start..i];
             start = i + 1;
             let sent = turn.iter().find_map(|b| match b {
@@ -1053,13 +1053,13 @@ mod tests {
             tool("r", Kind::Read, Vec::new()),
             tool("e", Kind::Edit, vec![FileDiff { path: "a.rs".into(), old: Some("a\n".into()), new: "a\nb\nc\n".into() }]),
             Block::Permission(Permission { id: 1, title: "Edit".into(), answers: answers.clone(), chosen: Some("Allow".into()), tool: String::new() }),
-            Block::TurnEnded { at: 31_000, worked_ms: 30_000 },
+            Block::TurnEnded { at: 31_000, worked_ms: 30_000, changes: None },
             Block::User(Message { text: "two".into(), at: Some(100_000) }),
             Block::Permission(Permission { id: 2, title: "Run".into(), answers, chosen: Some("Reject".into()), tool: String::new() }),
-            Block::TurnEnded { at: 190_000, worked_ms: 90_000 },
+            Block::TurnEnded { at: 190_000, worked_ms: 90_000, changes: None },
             // Counted live already: left be.
             Block::User(Message { text: "three".into(), at: Some(500_000) }),
-            Block::TurnEnded { at: 560_000, worked_ms: 60_000 },
+            Block::TurnEnded { at: 560_000, worked_ms: 60_000, changes: None },
         ];
         {
             let tx = conn.transaction().unwrap();

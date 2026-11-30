@@ -70,7 +70,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
     match kind {
         TabKind::Chat => Glyph::Message.into(),
         TabKind::File(_) => Glyph::FileCode.into(),
-        TabKind::Diff(_) | TabKind::GitDiff(..) => Glyph::FileDiff.into(),
+        TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::TurnDiff { .. } => Glyph::FileDiff.into(),
         TabKind::Terminal(_) => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::GitOutput(_) => Glyph::Branch.into(),
@@ -945,6 +945,12 @@ impl Workspace {
                     let many = self.current_project().roots().len() > 1;
                     ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
                 }
+                TabKind::TurnDiff { path: Some(path), .. } => {
+                    let full = path.to_string_lossy().into_owned();
+                    let (name, _) = split_path(&full);
+                    (name.to_string(), "Turn".to_string())
+                }
+                TabKind::TurnDiff { path: None, .. } => ("Turn changes".to_string(), String::new()),
             };
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
@@ -958,6 +964,8 @@ impl Workspace {
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
+                    TabKind::TurnDiff { root, path: Some(path), .. } => format!("One turn's changes · {}", full(&root.join(path))),
+                    TabKind::TurnDiff { root, path: None, .. } => format!("Everything one turn changed · {}", full(root)),
                     TabKind::Browser(id) => match self.browsers.get(id) {
                         Some(Ok(b)) => b.read(cx).url.clone(),
                         _ => "Browser".to_string(),
@@ -1099,7 +1107,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::TurnDiff { .. } => None,
         }
     }
 
@@ -1116,6 +1124,8 @@ impl Workspace {
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
             TabKind::Browser(id) => return self.browser_view(*id, cx),
             TabKind::Commits(root) => return self.history_view(root, window, cx),
+            TabKind::TurnDiff { root, start, end, path: Some(path) } => return self.turn_diff_view(root, start, end, path, window, cx),
+            TabKind::TurnDiff { root, start, end, path: None } => return self.turn_all_view(root, start, end, window, cx),
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {

@@ -264,7 +264,7 @@ pub(super) fn pane_header(colors: Palette, glyph: impl Into<Icon>, path: &str, t
 /// numbers, syntax colours, and a quiet gap between hunks instead of `@@` lines.
 /// Returns the rows, the longest line in characters, and the gutter's width.
 #[allow(clippy::too_many_arguments)]
-fn diff_body(
+pub(super) fn diff_body(
     colors: Palette,
     name: &str,
     old: &str,

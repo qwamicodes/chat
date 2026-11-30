@@ -12,8 +12,20 @@ use gpui_component::{
 /// How long a toast stays when the pointer isn't on it.
 const SHOW_FOR: Duration = Duration::from_secs(8);
 
+/// What a toast is about, which picks its icon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToastKind {
+    /// Something failed.
+    Error,
+    /// Something asked for was done.
+    Success,
+    /// Worth knowing, nothing went wrong.
+    Info,
+}
+
 pub(super) struct Toast {
     id: usize,
+    kind: ToastKind,
     title: SharedString,
     detail: Option<SharedString>,
     action: Option<ToastAction>,
@@ -62,8 +74,20 @@ impl GitFailure {
 }
 
 impl Workspace {
+    /// A toast saying something failed.
     pub(super) fn show_toast(
         &mut self,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_notice(ToastKind::Error, title, detail, action, cx);
+    }
+
+    pub(super) fn show_notice(
+        &mut self,
+        kind: ToastKind,
         title: impl Into<SharedString>,
         detail: Option<SharedString>,
         action: Option<ToastAction>,
@@ -75,7 +99,7 @@ impl Workspace {
             cx.background_executor().timer(SHOW_FOR).await;
             let _ = this.update(cx, |s, cx| s.expire_toast(id, cx));
         });
-        self.toast = Some(Toast { id, title: title.into(), detail, action, hovered: false, expired: false, _dismiss: dismiss });
+        self.toast = Some(Toast { id, kind, title: title.into(), detail, action, hovered: false, expired: false, _dismiss: dismiss });
         cx.notify();
     }
 
@@ -129,7 +153,14 @@ impl Workspace {
                     .pl_3()
                     .pr_1()
                     .py_2()
-                    .child(icon(IconName::CircleX).size(px(14.)).mt(px(2.)).flex_shrink_0().text_color(rgb(colors.red)))
+                    .child({
+                        let (glyph, hue) = match toast.kind {
+                            ToastKind::Error => (IconName::CircleX, colors.red),
+                            ToastKind::Success => (IconName::CircleCheck, colors.green),
+                            ToastKind::Info => (IconName::Info, colors.muted),
+                        };
+                        icon(glyph).size(px(14.)).mt(px(2.)).flex_shrink_0().text_color(rgb(hue))
+                    })
                     .child(
                         col()
                             .flex_1()

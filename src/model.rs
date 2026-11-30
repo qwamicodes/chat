@@ -304,11 +304,39 @@ pub enum Block {
     Notice(String),
     /// The agent isn't signed in, with the command that signs it in when there is one.
     SignIn { agent: String, command: Option<String> },
-    /// The close of an agent turn: when it ended and how long the agent worked.
-    TurnEnded { at: i64, worked_ms: u64 },
+    /// The close of an agent turn: when it ended and how long the agent worked,
+    /// and, in a Git checkout, snapshots of its files from before and after.
+    TurnEnded {
+        at: i64,
+        worked_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changes: Option<TurnChanges>,
+    },
     /// The thread moved to another agent. `brief` is the digest of everything
     /// above, sent ahead of the next message so the new agent can pick up.
     Handoff { from: String, to: String, at: i64, brief: String },
+}
+
+/// What a turn changed, as two checkpoints of the checkout it ran in (see
+/// `git::checkpoint`): its files as the turn began and as it ended.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TurnChanges {
+    pub root: PathBuf,
+    pub start: String,
+    pub end: String,
+    /// Its changes have been taken back out of the files; they can be put back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverted: bool,
+}
+
+/// Where a thread's checkpoint for the running turn stands. `turn` is the
+/// turn's first block, which tells one turn from the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnCheckpoint {
+    Taking { turn: usize },
+    Taken { turn: usize, root: PathBuf, commit: String },
+    /// Not a Git checkout, or Git failed: no changes for this turn.
+    Failed { turn: usize },
 }
 
 /// The live connection behind a thread. Dropping it stops the agent process.
@@ -353,6 +381,8 @@ pub struct Thread {
     /// Where the agent runs when not in the project folder: a worktree the
     /// thread was started in. Its sessions are kept there, so it stays.
     pub cwd: Option<PathBuf>,
+    /// The running turn's start checkpoint, while its end one is still to take.
+    pub checkpoint: Option<TurnCheckpoint>,
     /// What each setting was when the session opened: the agent's defaults.
     pub defaults: Vec<(String, String)>,
     /// Index of the current turn's first block. Steering adds user blocks
@@ -419,6 +449,7 @@ impl Thread {
             picks: Vec::new(),
             worktrees: Default::default(),
             cwd: None,
+            checkpoint: None,
             defaults: Vec::new(),
             turn_start: 0,
             turn_began: None,
@@ -461,6 +492,11 @@ impl Thread {
 
     pub fn is_active(&self) -> bool {
         self.state.busy() || self.pending_steer.is_some()
+    }
+
+    /// The running turn, by its first block; `None` between turns.
+    pub fn running_turn(&self) -> Option<usize> {
+        self.turn_began.is_some().then_some(self.turn_start)
     }
 
     /// Move a started thread to another agent. Its session holds the
@@ -584,7 +620,7 @@ impl Thread {
     }
     fn stamp_turn_at(&mut self, at: i64) {
         if let Some(began) = self.turn_began.take() {
-            self.blocks.push(Block::TurnEnded { at, worked_ms: (at - began).max(0) as u64 });
+            self.blocks.push(Block::TurnEnded { at, worked_ms: (at - began).max(0) as u64, changes: None });
             self.mark_active(at);
         }
     }

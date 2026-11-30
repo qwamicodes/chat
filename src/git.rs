@@ -250,6 +250,10 @@ pub enum Operation {
     CreateBranch(String),
     /// Delete a local branch; without `force`, Git refuses one not merged yet.
     DeleteBranch { name: String, force: bool },
+    /// Remove a worktree's folder and its record; without `force`, Git
+    /// refuses one with changes. `branch`, its branch, is deleted next if
+    /// it's merged (see the Changes page's handling); else it stays.
+    RemoveWorktree { path: PathBuf, force: bool, branch: Option<String> },
 }
 
 fn command(root: &Path) -> Command {
@@ -955,6 +959,191 @@ pub fn blame_text(file: &Path, text: &str) -> Option<FileInfo> {
     Some(FileInfo { commits, blame, ..Default::default() })
 }
 
+// ── Turn checkpoints ────────────────────────────────────────────────────────
+// A snapshot of a checkout's files, untracked ones included and ignored ones
+// left out, taken at a turn's start and end so the turn's own changes are the
+// difference between the two, however the agent made them. Each is a commit
+// built through a throwaway index, so the real index, HEAD and files are never
+// touched, and kept from garbage collection by a ref under `refs/chat/`.
+
+const CHECKPOINT_REFS: &str = "refs/chat/checkpoints/";
+
+/// Snapshot the checkout `dir` is in: its top level and the checkpoint commit.
+pub fn checkpoint(dir: &Path) -> Result<(PathBuf, String), String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let index = run(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = path(index.trim_ascii_end());
+    // A copy of the real index keeps its file stats, so unchanged files aren't read again.
+    let scratch = std::env::temp_dir().join(format!("chat-checkpoint-{}-{}", std::process::id(), rand::random::<u64>()));
+    if index.exists() {
+        std::fs::copy(&index, &scratch).map_err(|e| e.to_string())?;
+    }
+    let with_index = |args: &[&str]| checked(command(&root).env("GIT_INDEX_FILE", &scratch).args(args).output());
+    let tree = with_index(&["add", "-A"]).and_then(|_| with_index(&["write-tree"]));
+    let _ = std::fs::remove_file(&scratch);
+    let tree = String::from_utf8_lossy(&tree?).trim().to_owned();
+    let commit = checked(
+        command(&root)
+            .env("GIT_AUTHOR_NAME", "chat")
+            .env("GIT_AUTHOR_EMAIL", "chat@localhost")
+            .env("GIT_COMMITTER_NAME", "chat")
+            .env("GIT_COMMITTER_EMAIL", "chat@localhost")
+            .args(["commit-tree", &tree, "-m", "chat turn checkpoint"])
+            .output(),
+    )?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_owned();
+    run(&root, &["update-ref", &format!("{CHECKPOINT_REFS}{commit}"), &commit])?;
+    Ok((root, commit))
+}
+
+/// Let go of checkpoints, once nothing shows them: their refs go, and Git
+/// collects the commits in time.
+pub fn drop_checkpoints(root: &Path, commits: &[String]) {
+    for commit in commits {
+        let _ = run(root, &["update-ref", "-d", &format!("{CHECKPOINT_REFS}{commit}")]);
+    }
+}
+
+/// The files a turn changed, from its start checkpoint to its end one, with
+/// lines added and removed (none for binary files).
+pub fn turn_files(root: &Path, start: &str, end: &str) -> Result<Vec<(PathBuf, Option<(u32, u32)>)>, String> {
+    run(root, &["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--no-renames", start, end]).map(|out| parse_numstat(&out))
+}
+
+/// A file's text at a checkpoint; empty when it didn't exist then.
+pub fn checkpoint_text(root: &Path, commit: &str, file: &Path) -> String {
+    let spec = format!("{commit}:{}", file.to_string_lossy());
+    run(root, &["show", &spec]).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
+/// Stage only what a turn changed: its start-to-end patch, applied to the
+/// index with a three-way merge, so earlier or later turns' changes to the
+/// same files stay unstaged. `unstage` takes it back out. If Git can't keep
+/// the turns apart, the index is put back as it was and the reason returned.
+pub fn stage_turn(root: &Path, start: &str, end: &str, unstage: bool) -> Result<(), String> {
+    let patch = run(root, &["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", start, end])?;
+    if patch.is_empty() {
+        return Ok(());
+    }
+    let index = run(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = path(index.trim_ascii_end());
+    let backup = std::fs::read(&index).ok();
+    let mut cmd = command(root);
+    cmd.args(["apply", "--cached", "--3way", "--whitespace=nowarn"]);
+    if unstage {
+        cmd.arg("-R");
+    }
+    let applied = (|| {
+        use std::io::Write;
+        let mut child = cmd
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        child.stdin.take().ok_or("no stdin")?.write_all(&patch).map_err(|e| e.to_string())?;
+        checked(child.wait_with_output())
+    })();
+    // A three-way apply that conflicts leaves the index half-merged: undo it.
+    let conflicted = run(root, &["diff", "--cached", "--name-only", "--diff-filter=U"]).is_ok_and(|o| !o.is_empty());
+    if applied.is_err() || conflicted {
+        if let Some(backup) = backup {
+            let _ = std::fs::write(&index, backup);
+        }
+        return Err(match applied {
+            Err(e) => e,
+            Ok(_) => "This turn's changes overlap another turn's in the same lines, so Git can't stage them apart.".into(),
+        });
+    }
+    Ok(())
+}
+
+/// A file's bytes at a checkpoint; `None` when it didn't exist then.
+fn checkpoint_bytes(root: &Path, commit: &str, file: &Path) -> Option<Vec<u8>> {
+    let spec = format!("{commit}:{}", file.to_string_lossy());
+    run(root, &["cat-file", "-e", &spec]).ok()?;
+    run(root, &["show", &spec]).ok()
+}
+
+/// Undo what a turn changed in the working files, keeping whatever changed
+/// since: each file goes through a three-way merge from the turn's end back
+/// to its start, on top of how it is now. Nothing is written unless every
+/// file comes out clean; the index is never touched. Returns the files changed.
+pub fn revert_turn(root: &Path, start: &str, end: &str) -> Result<Vec<PathBuf>, String> {
+    let files = turn_files(root, start, end)?;
+    let scratch = std::env::temp_dir().join(format!("chat-revert-{}-{}", std::process::id(), rand::random::<u64>()));
+    std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+    // What each file becomes (`None`: removed), worked out before anything is written.
+    let mut plan: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut stuck: Vec<String> = Vec::new();
+    for (file, _) in &files {
+        let (before, after) = (checkpoint_bytes(root, start, file), checkpoint_bytes(root, end, file));
+        let now = std::fs::read(root.join(file)).ok();
+        if now == after {
+            // Untouched since the turn: straight back to how it was.
+            plan.push((file.clone(), before));
+            continue;
+        }
+        let (Some(now), Some(after), Some(before)) = (now, after, before) else {
+            // Created or deleted by the turn, and changed again since.
+            stuck.push(file.to_string_lossy().into_owned());
+            continue;
+        };
+        let write = |name: &str, bytes: &[u8]| {
+            let path = scratch.join(name);
+            std::fs::write(&path, bytes).map(|_| path).map_err(|e| e.to_string())
+        };
+        let (ours, base, theirs) = (write("ours", &now)?, write("base", &after)?, write("theirs", &before)?);
+        // The turn's change, start → end, taken back out of how the file is now.
+        let merged = Command::new("git").arg("merge-file").arg("-p").arg("-q").arg(&ours).arg(&base).arg(&theirs).output();
+        match merged {
+            Ok(out) if out.status.success() => plan.push((file.clone(), Some(out.stdout))),
+            _ => stuck.push(file.to_string_lossy().into_owned()),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    if !stuck.is_empty() {
+        return Err(format!(
+            "Nothing was changed: other changes overlap this turn's in {}. Undo those first, or edit by hand.",
+            stuck.join(", ")
+        ));
+    }
+    for (file, bytes) in &plan {
+        let path = root.join(file);
+        match bytes {
+            Some(bytes) => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+            }
+            None => {
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", file.display()))?;
+                }
+            }
+        }
+    }
+    Ok(plan.into_iter().map(|(f, _)| f).collect())
+}
+
+/// Start branch `wanted` (or `wanted-2`, `-3`… when taken) at `HEAD` in the
+/// checkout `dir` is in, and switch to it, carrying uncommitted changes along.
+/// Returns the name it got.
+pub fn new_branch(dir: &Path, wanted: &str) -> Result<String, String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let taken = |name: &str| run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).is_ok();
+    let name = (1..100)
+        .map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted}-{n}") })
+        .find(|n| !taken(n))
+        .ok_or("Every name like this one is taken.")?;
+    checked(command(&root).args(["switch", "-q", "-c"]).arg(&name).output())?;
+    Ok(name)
+}
+
 /// Where a new worktree for `branch` of the repository whose main checkout is
 /// `main` goes: `~/.chat/worktrees/<repo>/<branch>`, numbered if taken.
 pub fn worktree_path(main: &Path, branch: &str) -> Option<PathBuf> {
@@ -1047,6 +1236,14 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         }
         Operation::CreateBranch(name) => {
             checked(command(root).args(["switch", "-q", "-c"]).arg(name.trim()).output())?;
+        }
+        Operation::RemoveWorktree { path, force, .. } => {
+            let mut cmd = command(root);
+            cmd.args(["worktree", "remove"]);
+            if force {
+                cmd.arg("--force");
+            }
+            checked(cmd.arg(&path).output())?;
         }
         Operation::DeleteBranch { name, force } => {
             checked(command(root).args(["branch", "-q", if force { "-D" } else { "-d" }]).arg(&name).output())?;

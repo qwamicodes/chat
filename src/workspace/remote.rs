@@ -826,7 +826,7 @@ impl Workspace {
                 Block::Ask(ask) => ask_json(index, ask),
                 Block::Notice(text) => json!({"kind": "notice", "index": index, "text": text}),
                 Block::SignIn { agent, .. } => json!({"kind": "notice", "index": index, "text": format!("{agent} needs you to sign in on the Mac.")}),
-                Block::TurnEnded { at, worked_ms } => json!({"kind": "ended", "index": index, "at": at, "worked_ms": worked_ms}),
+                Block::TurnEnded { at, worked_ms, .. } => json!({"kind": "ended", "index": index, "at": at, "worked_ms": worked_ms}),
                 Block::Handoff { from, to, .. } => json!({"kind": "notice", "index": index, "text": format!("Handed off from {from} to {to}.")}),
             });
         }

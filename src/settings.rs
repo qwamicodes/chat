@@ -156,6 +156,47 @@ pub struct Settings {
     /// on before any pick, by agent name, so projects with no picks keep it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub base_picks: BTreeMap<String, Picks>,
+    /// Where the window was left, to open there again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last: Option<LastPlace>,
+}
+
+/// Where things were left: the project on show, each project's thread and
+/// tabs, and the panels.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastPlace {
+    /// The project on show, by its key; empty for Chats.
+    pub project: String,
+    /// The right panel's page: Context, Changes or Files.
+    pub side: String,
+    pub side_open: bool,
+    pub threads_open: bool,
+    /// By project key.
+    pub views: BTreeMap<String, LastView>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastView {
+    /// The thread on show, by its id in the store.
+    pub thread: Option<i64>,
+    /// Tabs beside the chat, which is always first and isn't listed.
+    pub tabs: Vec<LastTab>,
+    /// The tab on show; 0 is the chat.
+    pub active: usize,
+}
+
+/// A tab worth opening again. Browsers, logs and Git output aren't kept.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LastTab {
+    File { path: PathBuf },
+    Diff { path: PathBuf },
+    GitDiff { path: PathBuf, staged: bool },
+    Terminal { cwd: PathBuf },
+    Commits { root: PathBuf },
+    TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
 }
 
 /// Setting choices as (id, value).

@@ -72,6 +72,7 @@ fn operation_name(operation: &Operation) -> &'static str {
         Operation::Switch(_) | Operation::Track(_) => "Switch branch",
         Operation::CreateBranch(_) => "Create branch",
         Operation::DeleteBranch { .. } => "Delete branch",
+        Operation::RemoveWorktree { .. } => "Remove worktree",
     }
 }
 
@@ -380,12 +381,23 @@ impl Workspace {
         self.stash_drop_armed = None;
         self.discard_armed = None;
         self.branch_delete_armed = None;
+        self.worktree_remove_armed = None;
         self.git_revision += 1;
         cx.notify();
         let what = operation_name(&operation);
         // A branch Git won't delete unmerged is armed again, for a forced delete.
         let deleting = match &operation {
             Operation::DeleteBranch { name, force: false } => Some(name.clone()),
+            _ => None,
+        };
+        // And a worktree it won't remove for its changes, for a forced remove.
+        let removing = match &operation {
+            Operation::RemoveWorktree { path, force: false, .. } => Some(path.clone()),
+            _ => None,
+        };
+        // A removed worktree's branch goes next, safely: Git keeps it if unmerged.
+        let then_delete = match &operation {
+            Operation::RemoveWorktree { branch: Some(name), .. } => Some(name.clone()),
             _ => None,
         };
         let committed = match &operation {
@@ -407,6 +419,9 @@ impl Workspace {
                         if let Some(name) = deleting.filter(|_| error.contains("not fully merged")) {
                             s.branch_delete_armed = Some((name, true));
                         }
+                        if let Some(path) = removing.filter(|_| error.contains("--force")) {
+                            s.worktree_remove_armed = Some((path, true));
+                        }
                         s.git_failed(folder, what, error, cx)
                     }
                     Ok(()) => {
@@ -416,6 +431,11 @@ impl Workspace {
                         }
                         s.clear_commit_message = committed;
                         s.restore_commit_message = undone;
+                        if let Some(name) = then_delete {
+                            // Unmerged, it fails with Git's reason and is armed for a forced delete.
+                            s.git_operation(Operation::DeleteBranch { name, force: false }, cx);
+                            return;
+                        }
                     }
                 }
                 s.git_diffs.clear();
@@ -533,6 +553,19 @@ impl Workspace {
             };
             for name in &snapshot.branches {
                 let current = *name == snapshot.branch;
+                // Git won't switch to or delete a branch another worktree has out.
+                let elsewhere = (!current)
+                    .then(|| snapshot.worktrees.iter().find(|w| w.branch.as_deref() == Some(name.as_str())))
+                    .flatten();
+                if let Some(tree) = elsewhere {
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(name.clone())
+                            .icon(Glyph::Branch)
+                            .detail(format!("in {}", crate::model::folder_name(&tree.path)))
+                            .disabled(true),
+                    ));
+                    continue;
+                }
                 let mut item = crate::menu::Item::new(name.clone()).icon(Glyph::Branch).checked(current).disabled(blocked && !current);
                 if !current {
                     item = item.on_click(run(Operation::Switch(name.clone())));
@@ -578,17 +611,40 @@ impl Workspace {
                 for tree in others {
                     let (weak, folder, path) = (weak.clone(), folder.clone(), tree.path.clone());
                     let current = here.as_ref().is_some_and(|h| same_dir(h, &tree.path));
-                    entries.push(crate::menu::Entry::Item(
-                        crate::menu::Item::new(crate::model::folder_name(&tree.path))
-                            .icon(Glyph::Worktree)
-                            .detail(tree.branch.clone().unwrap_or_else(|| "detached".into()))
-                            .checked(current)
-                            .disabled(s.git_busy || current)
-                            .on_click(move |_, cx| {
+                    // Not the one showing, nor one an agent is at work in.
+                    let in_use = s.projects.iter().flat_map(|p| &p.threads).any(|t| t.is_active() && t.cwd.as_ref().is_some_and(|c| same_dir(c, &tree.path)));
+                    let mut item = crate::menu::Item::new(crate::model::folder_name(&tree.path))
+                        .icon(Glyph::Worktree)
+                        .detail(tree.branch.clone().unwrap_or_else(|| "detached".into()))
+                        .checked(current)
+                        .disabled(s.git_busy || current)
+                        .on_click({
+                            let (weak, path) = (weak.clone(), path.clone());
+                            move |_, cx| {
                                 let Some(folder) = folder.clone() else { return };
                                 let _ = weak.update(cx, |s, cx| s.start_in_worktree(folder, path.clone(), cx));
+                            }
+                        });
+                    if !current && !in_use && !s.git_busy {
+                        item = match &s.worktree_remove_armed {
+                            Some((armed, force)) if same_dir(armed, &path) => {
+                                let (label, tip) = if *force {
+                                    ("Force remove?", "It has changes: click to remove it and lose them")
+                                } else {
+                                    ("Remove?", "Click again to remove this worktree, and its branch if merged")
+                                };
+                                let branch = tree.branch.clone();
+                                item.armed_action(label, tip, run(Operation::RemoveWorktree { path: path.clone(), force: *force, branch }))
+                            }
+                            _ => item.action(IconName::Delete, "Remove worktree", move |_, cx| {
+                                let _ = weak.update(cx, |s, cx| {
+                                    s.worktree_remove_armed = Some((path.clone(), false));
+                                    cx.notify();
+                                });
                             }),
-                    ));
+                        };
+                    }
+                    entries.push(crate::menu::Entry::Item(item));
                 }
             }
             let create = weak.clone();

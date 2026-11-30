@@ -2103,3 +2103,33 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     assert_eq!(sent(&mut d, 3, "rejected").len(), 1);
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// With the slash menu open, Enter picks the highlighted command into the
+/// composer, ready for its arguments; it doesn't send the message.
+#[gpui::test]
+fn slash_menu_enter_picks_instead_of_sending(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, _| {
+        if let Some(t) = s.current_thread_mut() {
+            t.commands = vec![("review".into(), "Review the changes".into()), ("release".into(), "Cut a release".into())];
+        }
+    });
+    let ws = d.ws.clone();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    d.settle();
+    d.keys("/ r e v");
+    let shown = d.cx.update(|window, cx| ws.read(cx).command_matches(window, cx).len());
+    assert_eq!(shown, 1, "the menu shows the one match");
+    d.keys("enter");
+    let (value, sent) = d.cx.update(|_, cx| {
+        let s = ws.read(cx);
+        (s.composer.read(cx).value().to_string(), s.current_thread().is_some_and(|t| !t.blocks.is_empty()))
+    });
+    assert_eq!(value, "/review ", "Enter fills the command in");
+    assert!(!sent, "and sends nothing");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

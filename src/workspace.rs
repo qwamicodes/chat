@@ -35,6 +35,9 @@ mod history;
 mod syntax;
 mod terminal;
 mod toast;
+mod turns;
+mod place;
+mod branch_prompt;
 mod usage;
 pub use terminal::init_terminal_keys;
 pub use syntax::editor_theme;
@@ -121,6 +124,9 @@ pub enum TabKind {
     Browser(usize),
     /// A repository's commit graph, by its root.
     Commits(PathBuf),
+    /// What one agent turn changed: the checkout's root, the turn's start and
+    /// end checkpoints, and one file's path in the checkout, or every file.
+    TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
 }
 
 pub struct Tab {
@@ -383,6 +389,25 @@ pub struct Workspace {
     /// The branch a first click on its delete button armed, and whether the
     /// next click forces it: Git refused it as not merged.
     branch_delete_armed: Option<(String, bool)>,
+    /// The same for removing a worktree; forced once Git refused it for its changes.
+    worktree_remove_armed: Option<(PathBuf, bool)>,
+    /// Each turn's changed files, by its start and end checkpoints.
+    turn_files: Rc<RefCell<HashMap<(String, String), turns::TurnFiles>>>,
+    /// A file's text at a turn's start and end, for its diff.
+    turn_texts: Rc<RefCell<HashMap<(String, String, PathBuf), Option<(String, String)>>>>,
+    /// The turn whose changes are being staged.
+    turn_staging: Option<(String, String)>,
+    /// A `%` message waiting for its branch to be named and made.
+    branch_pending: Option<branch_prompt::Pending>,
+    /// Text to put back in the composer on the next frame.
+    refill_composer: Option<composer::Draft>,
+    /// The turn whose Revert a first click armed; a second click reverts it.
+    turn_revert_armed: Option<(String, String)>,
+    /// Files folded away in turns' changes tabs: start, end, path.
+    turn_folded: HashSet<(String, String, PathBuf)>,
+    /// A file picked in a turn's card, for its changes tab to scroll to.
+    turn_reveal: RefCell<Option<((String, String), PathBuf)>>,
+    turn_scroll: ScrollHandle,
     /// The section, staged or not, a first click on Discard all armed; a
     /// second click discards.
     discard_armed: Option<bool>,
@@ -652,6 +677,16 @@ impl Workspace {
             stash_drop_armed: None,
             thread_delete_armed: None,
             branch_delete_armed: None,
+            worktree_remove_armed: None,
+            turn_files: Rc::default(),
+            turn_texts: Rc::default(),
+            turn_staging: None,
+            turn_revert_armed: None,
+            branch_pending: None,
+            refill_composer: None,
+            turn_folded: HashSet::new(),
+            turn_reveal: RefCell::default(),
+            turn_scroll: ScrollHandle::new(),
             discard_armed: None,
             amend: false,
             amend_drop: HashSet::new(),
@@ -723,6 +758,7 @@ impl Workspace {
                 s.save_all_edits(cx);
             }
             s.save_now();
+            s.remember_place();
             s.lsp_shutdown();
             async {}
         }));
@@ -740,12 +776,15 @@ impl Workspace {
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
         workspace.watch_prototypes(cx);
-        // Reopen where things were left: the project's latest thread.
-        if workspace.current_project().threads.is_empty() {
-            workspace.start_thread(cx);
-        } else {
-            let first = workspace.first_listed();
-            workspace.select_thread(first, cx);
+        // Reopen where things were left: the project, thread and tabs on show
+        // when the app last closed, else the project's latest thread.
+        if !workspace.restore_place(cx) {
+            if workspace.current_project().threads.is_empty() {
+                workspace.start_thread(cx);
+            } else {
+                let first = workspace.first_listed();
+                workspace.select_thread(first, cx);
+            }
         }
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
@@ -821,6 +860,8 @@ impl Workspace {
                 self.terminals = view.terminals;
                 self.git_repo = view.git_repo;
                 self.active = view.active.min(self.tabs.len().saturating_sub(1));
+                // Tabs brought back from the last session start their shells now.
+                self.reopen_terminals(cx);
             }
             None => {
                 self.tabs = vec![Tab { id: self.next_tab, kind: TabKind::Chat, pinned: false }];
@@ -952,6 +993,8 @@ impl Workspace {
                 self.live.push(id);
             }
         }
+        // The next start opens here, even if this one doesn't end with a quit.
+        self.remember_place();
         cx.notify();
     }
     /// Put a fresh thread at the top of the current project and connect its agent,
@@ -968,6 +1011,86 @@ impl Workspace {
         self.projects[self.project].threads.insert(0, thread);
         self.select_thread(0, cx);
     }
+    /// The checkout a thread's agent works in: its own worktree, one it
+    /// reported for the project folder, else the folder. `None` for chats.
+    fn thread_checkout(&self, project: usize, t: &Thread) -> Option<PathBuf> {
+        let folder = self.projects.get(project)?.path.clone()?;
+        t.cwd.clone().or_else(|| t.worktrees.get(&folder).cloned()).filter(|d| d.is_dir()).or(Some(folder))
+    }
+
+    /// Keep turn checkpoints in step with turns: a snapshot of the checkout
+    /// when a turn begins, and another once it has ended, kept on the turn's
+    /// closing block so its changes can be shown and staged. Off the main
+    /// thread; a snapshot takes milliseconds, well ahead of an agent's first edit.
+    fn sync_checkpoints(&mut self, cx: &mut Context<Self>) {
+        use crate::model::TurnCheckpoint as C;
+        // First, turns that have ended: their end snapshot goes on their closing block.
+        let mut ends = Vec::new();
+        for t in self.projects.iter_mut().flat_map(|p| &mut p.threads) {
+            let running = t.running_turn();
+            let turn = match &t.checkpoint {
+                Some(C::Taking { turn } | C::Taken { turn, .. } | C::Failed { turn }) => *turn,
+                None => continue,
+            };
+            if running == Some(turn) || matches!(t.checkpoint, Some(C::Taking { .. })) {
+                continue;
+            }
+            if let Some(C::Taken { root, commit, .. }) = t.checkpoint.take() {
+                let closing = t.blocks.iter().enumerate().skip(turn).find(|(_, b)| matches!(b, Block::TurnEnded { .. })).map(|(i, _)| i);
+                if let Some(closing) = closing {
+                    ends.push((t.id, closing, root, commit));
+                }
+            }
+        }
+        // Then turns just begun: their start snapshot.
+        let mut starts = Vec::new();
+        for p in 0..self.projects.len() {
+            for i in 0..self.projects[p].threads.len() {
+                let t = &self.projects[p].threads[i];
+                let Some(turn) = t.running_turn().filter(|_| t.checkpoint.is_none()) else { continue };
+                let dir = self.thread_checkout(p, t);
+                let t = &mut self.projects[p].threads[i];
+                match dir {
+                    Some(dir) => {
+                        t.checkpoint = Some(C::Taking { turn });
+                        starts.push((t.id, turn, dir));
+                    }
+                    None => t.checkpoint = Some(C::Failed { turn }),
+                }
+            }
+        }
+        for (id, turn, dir) in starts {
+            cx.spawn(async move |this, cx| {
+                let taken = cx.background_executor().spawn(async move { crate::git::checkpoint(&dir) }).await;
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(t) = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) {
+                        t.checkpoint = Some(match taken {
+                            Ok((root, commit)) => C::Taken { turn, root, commit },
+                            Err(_) => C::Failed { turn },
+                        });
+                    }
+                    // The turn may have ended while it was taken.
+                    s.sync_checkpoints(cx);
+                });
+            })
+            .detach();
+        }
+        for (id, closing, root, start) in ends {
+            cx.spawn(async move |this, cx| {
+                let taken = cx.background_executor().spawn(async move { crate::git::checkpoint(&root) }).await;
+                let Ok((root, end)) = taken else { return };
+                let _ = this.update(cx, |s, cx| {
+                    let Some(t) = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+                    if let Some(Block::TurnEnded { changes, .. }) = t.blocks.get_mut(closing) {
+                        *changes = Some(crate::model::TurnChanges { root, start, end, reverted: false });
+                        s.save_soon(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
     /// Delete a thread of the current project for good: its agent is
     /// stopped and its transcript leaves the store on the next save. Usage
     /// stats keep its turns; worktrees and files it touched stay on disk.
@@ -983,7 +1106,24 @@ impl Workspace {
             self.restore_draft = true;
         }
         // Dropping the thread drops its session, which stops its agent.
-        drop(self.projects[self.project].threads.remove(index));
+        let thread = self.projects[self.project].threads.remove(index);
+        // Its turns' checkpoints go too, once nothing shows them.
+        let mut checkpoints: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for block in &thread.blocks {
+            if let Block::TurnEnded { changes: Some(c), .. } = block {
+                checkpoints.entry(c.root.clone()).or_default().extend([c.start.clone(), c.end.clone()]);
+            }
+        }
+        drop(thread);
+        if !checkpoints.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    for (root, commits) in checkpoints {
+                        crate::git::drop_checkpoints(&root, &commits);
+                    }
+                })
+                .detach();
+        }
         crate::notify::withdraw(id);
         self.live.retain(|l| *l != id);
         self.drafts.remove(&id);
@@ -1410,7 +1550,10 @@ impl Workspace {
                 let _ = self.settings.save();
             }
         }
+        let turn_before = thread.running_turn();
         thread.apply(event);
+        // A turn began or ended: its checkpoints follow.
+        let turn_moved = thread.running_turn() != turn_before;
         // A turn that finishes out of sight waits to be read.
         let ended = was_busy && matches!(thread.state, ThreadState::Done | ThreadState::Failed);
         if ended && !seen {
@@ -1440,6 +1583,9 @@ impl Workspace {
         // undone by the next chunk, nor by a drag on the scrollbar.
         if current && self.follow && self.holding_transcript.is_none() {
             self.transcript.scroll_to_bottom();
+        }
+        if turn_moved {
+            self.sync_checkpoints(cx);
         }
         self.save_soon(cx);
         cx.notify();
@@ -1771,8 +1917,17 @@ impl Workspace {
         let title = chat::replace_file_mentions(&draft, chat::Mentions::Names);
         let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
         let text = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
-        let (project, index) = (self.project, self.thread);
-        let mode = self.settings.follow_up_mode;
+        // `%` first: the message runs on a new branch, made before it's sent.
+        let unmark = |s: &str| s.trim_start().strip_prefix(branch_prompt::MARK).map(|r| r.trim_start().to_string());
+        if let (Some(title), Some(shown), Some(text)) = (unmark(&title), unmark(&shown), unmark(&text))
+            && !text.is_empty()
+        {
+            if self.branch_pending.is_none() {
+                let typed = self.composer.read(cx).content().clone();
+                self.send_on_new_branch(typed, title, shown, text, cx);
+            }
+            return;
+        }
         let Some(thread) = self.current_thread() else {
             return;
         };
@@ -1790,7 +1945,22 @@ impl Workspace {
         if text.is_empty() {
             return;
         }
-        if thread.session.is_none() {
+        let id = thread.id;
+        self.send_prompt(id, title, shown, text, cx);
+    }
+
+    /// Send a message in thread `id`, starting its agent if it has none.
+    fn send_prompt(&mut self, id: usize, title: String, shown: String, text: String, cx: &mut Context<Self>) {
+        let mode = self.settings.follow_up_mode;
+        let Some((project, index)) = self
+            .projects
+            .iter()
+            .enumerate()
+            .find_map(|(p, project)| project.threads.iter().position(|t| t.id == id).map(|i| (p, i)))
+        else {
+            return;
+        };
+        if self.projects[project].threads[index].session.is_none() {
             self.connect(project, index, cx);
         }
         let thread = &mut self.projects[project].threads[index];
@@ -1799,6 +1969,7 @@ impl Workspace {
         }
         let id = thread.id;
         thread.submit(shown, text, mode == FollowUpMode::Steer);
+        self.sync_checkpoints(cx);
         self.quote_marks.retain(|m| m.thread != id);
         self.clear_composer = true;
         self.clear_browser_notes(cx);
@@ -1846,6 +2017,7 @@ impl Workspace {
                 let _ = main.update(cx, |_, window, _| window.activate_window());
             });
         }
+        self.remember_place();
         cx.notify();
     }
     /// Read a file to show, as lines or as a picture, with its Git marks.
@@ -1986,6 +2158,7 @@ impl Workspace {
         if self.active >= index {
             self.active = self.active.saturating_sub(1);
         }
+        self.remember_place();
         cx.notify();
     }
     /// Close every tab but the one at `index` (and those that stay put), and show it.
@@ -2177,6 +2350,7 @@ impl Workspace {
         cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
             s.popup = None;
             s.branch_delete_armed = None;
+            s.worktree_remove_armed = None;
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
             if s.main_window.is_some_and(|main| main != window.window_handle()) {
@@ -2364,6 +2538,9 @@ impl Render for Workspace {
         }
         if std::mem::take(&mut self.clear_composer) {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if let Some(draft) = self.refill_composer.take() {
+            self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_draft) {
             let draft = self.draft_owner.and_then(|o| self.drafts.remove(&o)).unwrap_or_default();
