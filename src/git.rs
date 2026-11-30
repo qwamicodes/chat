@@ -955,6 +955,33 @@ pub fn blame_text(file: &Path, text: &str) -> Option<FileInfo> {
     Some(FileInfo { commits, blame, ..Default::default() })
 }
 
+/// Where a new worktree for `branch` of the repository whose main checkout is
+/// `main` goes: `~/.chat/worktrees/<repo>/<branch>`, numbered if taken.
+pub fn worktree_path(main: &Path, branch: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let repo = main.file_name()?.to_string_lossy().into_owned();
+    let name: String = branch.chars().map(|c| if c == '/' || c.is_whitespace() { '-' } else { c }).collect();
+    let base = home.join(".chat/worktrees").join(repo);
+    (1..).map(|n| if n == 1 { base.join(&name) } else { base.join(format!("{name}-{n}")) }).find(|p| !p.exists())
+}
+
+/// Check `branch` out in a new worktree at `path`: a new branch at `HEAD`
+/// when `create`, else the existing one.
+pub fn add_worktree(root: &Path, path: &Path, branch: &str, create: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut cmd = command(root);
+    cmd.args(["worktree", "add", "-q"]);
+    if create {
+        cmd.arg("-b").arg(branch).arg(path);
+    } else {
+        cmd.arg(path).arg(branch);
+    }
+    checked(cmd.output())?;
+    Ok(())
+}
+
 pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
     match operation {
         Operation::Stage(paths) | Operation::Unstage(paths) if paths.is_empty() => return Ok(()),

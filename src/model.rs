@@ -350,6 +350,9 @@ pub struct Thread {
     pub picks: Vec<(String, String)>,
     /// Worktrees the agent said it works in, by the project folder each belongs to.
     pub worktrees: std::collections::BTreeMap<PathBuf, PathBuf>,
+    /// Where the agent runs when not in the project folder: a worktree the
+    /// thread was started in. Its sessions are kept there, so it stays.
+    pub cwd: Option<PathBuf>,
     /// What each setting was when the session opened: the agent's defaults.
     pub defaults: Vec<(String, String)>,
     /// Index of the current turn's first block. Steering adds user blocks
@@ -415,6 +418,7 @@ impl Thread {
             session_id: None,
             picks: Vec::new(),
             worktrees: Default::default(),
+            cwd: None,
             defaults: Vec::new(),
             turn_start: 0,
             turn_began: None,

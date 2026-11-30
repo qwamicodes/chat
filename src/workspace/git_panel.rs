@@ -569,16 +569,112 @@ impl Workspace {
                     ));
                 }
             }
-            let weak = weak.clone();
+            // Worktrees other than the main checkout: each opens a new thread there.
+            let folder = s.git_folder();
+            let here = s.git_tree();
+            let others: Vec<_> = snapshot.worktrees.iter().skip(1).collect();
+            if !others.is_empty() {
+                entries.push(crate::menu::Entry::Label("Worktrees · opens a new thread".into()));
+                for tree in others {
+                    let (weak, folder, path) = (weak.clone(), folder.clone(), tree.path.clone());
+                    let current = here.as_ref().is_some_and(|h| same_dir(h, &tree.path));
+                    entries.push(crate::menu::Entry::Item(
+                        crate::menu::Item::new(crate::model::folder_name(&tree.path))
+                            .icon(Glyph::Worktree)
+                            .detail(tree.branch.clone().unwrap_or_else(|| "detached".into()))
+                            .checked(current)
+                            .disabled(s.git_busy || current)
+                            .on_click(move |_, cx| {
+                                let Some(folder) = folder.clone() else { return };
+                                let _ = weak.update(cx, |s, cx| s.start_in_worktree(folder, path.clone(), cx));
+                            }),
+                    ));
+                }
+            }
+            let create = weak.clone();
             entries.push(crate::menu::Entry::Item(
                 crate::menu::Item::from_query("Create branch", move |name, _, cx| {
-                    let _ = weak.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name), cx));
+                    let _ = create.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name), cx));
                 })
                 .icon(IconName::Plus)
                 .disabled(blocked),
             ));
+            let weak = weak.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::from_query("New thread in worktree", move |name, _, cx| {
+                    let _ = weak.update(cx, |s, cx| s.create_worktree(name, cx));
+                })
+                .icon(Glyph::Worktree)
+                .disabled(s.git_busy),
+            ));
             entries
         }, cx))
+    }
+
+    /// Start a thread whose agent works in `tree`, a worktree of the project
+    /// folder `folder`. An empty thread is used if there is one.
+    fn start_in_worktree(&mut self, folder: PathBuf, tree: PathBuf, cx: &mut Context<Self>) {
+        let project = self.project;
+        let main = self.projects[project].path.clone();
+        self.start_thread(cx);
+        let index = self.thread;
+        let Some(t) = self.projects[project].threads.get_mut(index) else { return };
+        t.worktrees.insert(folder.clone(), tree.clone());
+        // The agent runs in it when it's a worktree of the project's own folder;
+        // for an added folder it only shows in the Changes page.
+        if main.as_ref().is_some_and(|m| same_dir(m, &folder)) {
+            t.cwd = Some(tree);
+            // The session the empty thread had open ran in the folder.
+            if t.session.take().is_some() {
+                t.ready = false;
+                t.supports_steering = false;
+                t.settings.clear();
+            }
+            let id = t.id;
+            self.live.retain(|l| *l != id);
+            self.connect(project, index, cx);
+        }
+        self.git_picks.remove(&(self.current_thread().map(|t| t.id), folder));
+        self.refresh_git(cx);
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Make a worktree on branch `name` under `~/.chat/worktrees` for the
+    /// folder the Changes page shows, then start a thread in it. An existing
+    /// branch not checked out anywhere is used; otherwise a new one starts at `HEAD`.
+    fn create_worktree(&mut self, name: String, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        let (Some(folder), Some(snapshot)) = (self.git_folder(), self.git_snapshot()) else { return };
+        if name.is_empty() || self.git_busy {
+            return;
+        }
+        let root = snapshot.root.clone();
+        let main = snapshot.worktrees.first().map(|w| w.path.clone()).unwrap_or_else(|| root.clone());
+        let create = !snapshot.branches.contains(&name);
+        let Some(path) = git::worktree_path(&main, &name) else { return };
+        self.git_busy = true;
+        self.git_running = Some(GitRunning::Other);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn({
+                let path = path.clone();
+                async move { git::add_worktree(&root, &path, &name, create) }
+            }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.git_busy = false;
+                s.git_running = None;
+                match result {
+                    Ok(()) => s.start_in_worktree(folder, path, cx),
+                    Err(error) => {
+                        s.git_failed(folder, "New worktree", error, cx);
+                        s.refresh_git(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn worktree_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {

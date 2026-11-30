@@ -777,6 +777,10 @@ impl Workspace {
                     .when(stale && !armed, |s| s.opacity(0.5))
                     .child(row().w(px(14.)).flex_shrink_0().justify_center().child(state_mark(colors, t.state, t.unread)))
                     .child(one_line(t.title.clone(), 18.).flex_1().min_w_0())
+                    // Threads whose agent runs in a worktree say so.
+                    .when(t.cwd.is_some() && !armed, |s| {
+                        s.child(icon(Glyph::Worktree).size(px(12.)).flex_shrink_0().text_color(rgb(colors.quiet)))
+                    })
                     .child(
                         div()
                             .flex_shrink_0()

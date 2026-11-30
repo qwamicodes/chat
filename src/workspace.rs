@@ -957,8 +957,9 @@ impl Workspace {
     /// Put a fresh thread at the top of the current project and connect its agent,
     /// so its models are there to pick from before the first message.
     fn start_thread(&mut self, cx: &mut Context<Self>) {
-        // An untouched thread is already what a new one would be.
-        if let Some(blank) = self.current_project().threads.iter().position(|t| t.is_blank()) {
+        // An untouched thread is already what a new one would be, unless it was
+        // started in a worktree.
+        if let Some(blank) = self.current_project().threads.iter().position(|t| t.is_blank() && t.cwd.is_none()) {
             return self.select_thread(blank, cx);
         }
         self.next_thread += 1;
@@ -1174,10 +1175,12 @@ impl Workspace {
 
     /// Start the thread's agent and fold its events into the thread as they arrive.
     fn connect(&mut self, project: usize, thread: usize, cx: &mut Context<Self>) {
-        let cwd = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
+        let folder = self.projects[project].path.clone().unwrap_or_else(Settings::scratch);
         let extra = self.projects[project].folders.clone();
         let roots = self.projects[project].roots();
         let t = &mut self.projects[project].threads[thread];
+        // A thread started in a worktree runs there; one since removed falls back.
+        let cwd = t.cwd.clone().filter(|c| c.is_dir()).unwrap_or(folder);
         let Some(spec) = self.settings.agents.get(t.agent).cloned() else {
             return;
         };
