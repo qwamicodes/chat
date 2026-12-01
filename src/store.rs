@@ -161,6 +161,7 @@ impl Store {
                 thread.worktrees = row.worktrees;
                 thread.cwd = row.cwd.map(PathBuf::from);
                 thread.plan = row.plan;
+                thread.plan_turn = row.plan_turn.and_then(|t| usize::try_from(t).ok());
                 thread.usage = row.usage;
                 thread.cost = row.cost;
                 thread.turn_began = row.turn_began;
@@ -178,7 +179,7 @@ impl Store {
     fn read_threads(&self, project: &str) -> rusqlite::Result<Vec<ThreadRow>> {
         let mut query = self.read.prepare_cached(
             "SELECT t.id, title, agent, state, unread, session, picks, worktrees, plan, usage, cost,
-                    turn_began, created_at, active_at, saved_at, cwd
+                    turn_began, created_at, active_at, saved_at, cwd, plan_turn
              FROM threads t JOIN projects p ON p.id = t.project
              WHERE p.path = ?1 ORDER BY t.position",
         )?;
@@ -201,6 +202,7 @@ impl Store {
                 active_at: r.get(13)?,
                 saved_at: r.get(14)?,
                 cwd: r.get(15)?,
+                plan_turn: r.get(16)?,
             })
         })?;
         rows.collect()
@@ -263,6 +265,7 @@ impl Store {
                             picks: json(&t.current_picks()),
                             worktrees: json(&t.worktrees),
                             cwd: t.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                            plan_turn: t.plan_turn.map(|t| t as i64),
                             plan: json(&t.plan),
                             usage: t.usage.map(|u| json(&u)),
                             cost: t.cost.as_ref().map(json),
@@ -402,6 +405,7 @@ struct ThreadRow {
     picks: Vec<(String, String)>,
     worktrees: std::collections::BTreeMap<PathBuf, PathBuf>,
     cwd: Option<String>,
+    plan_turn: Option<i64>,
     plan: Vec<(Step, String)>,
     usage: Option<(u64, u64)>,
     cost: Option<(f64, String)>,
@@ -445,6 +449,7 @@ struct ThreadPlan {
     picks: String,
     worktrees: String,
     cwd: Option<String>,
+    plan_turn: Option<i64>,
     plan: String,
     usage: Option<String>,
     cost: Option<String>,
@@ -664,19 +669,20 @@ pub fn history(db: &Path) -> rusqlite::Result<crate::stats::History> {
 fn write_thread(tx: &rusqlite::Transaction, project: i64, t: &ThreadPlan, saved_at: i64) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO threads (id, project, position, title, agent, state, unread, session, picks, worktrees,
-                              plan, usage, cost, turn_began, created_at, active_at, saved_at, cwd)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                              plan, usage, cost, turn_began, created_at, active_at, saved_at, cwd, plan_turn)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
          ON CONFLICT(id) DO UPDATE SET
             project = excluded.project, position = excluded.position, title = excluded.title,
             agent = excluded.agent, state = excluded.state, unread = excluded.unread,
             session = excluded.session, picks = excluded.picks, worktrees = excluded.worktrees,
             plan = excluded.plan, usage = excluded.usage, cost = excluded.cost,
             turn_began = excluded.turn_began, created_at = excluded.created_at,
-            active_at = excluded.active_at, saved_at = excluded.saved_at, cwd = excluded.cwd",
+            active_at = excluded.active_at, saved_at = excluded.saved_at, cwd = excluded.cwd,
+            plan_turn = excluded.plan_turn",
     )?
     .execute(params![
         t.id, project, t.position, t.title, t.agent, t.state, t.unread, t.session, t.picks, t.worktrees,
-        t.plan, t.usage, t.cost, t.turn_began, t.created_at, t.active_at, saved_at, t.cwd
+        t.plan, t.usage, t.cost, t.turn_began, t.created_at, t.active_at, saved_at, t.cwd, t.plan_turn
     ])?;
     let Some(blocks) = &t.blocks else { return Ok(()) };
     for block in &blocks.writes {
@@ -809,6 +815,7 @@ fn import_json(tx: &rusqlite::Transaction, dir: &Path) -> rusqlite::Result<Vec<P
                 picks: json(&s.picks),
                 worktrees: json(&s.worktrees),
                 cwd: None,
+                plan_turn: None,
                 plan: json(&s.plan),
                 usage: s.usage.map(|u| json(&u)),
                 cost: s.cost.as_ref().map(json),

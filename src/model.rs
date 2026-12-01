@@ -362,6 +362,8 @@ pub struct Thread {
     /// Model, effort, mode: whatever the agent lets the user change mid-thread.
     pub settings: Vec<Setting>,
     pub plan: Vec<(Step, String)>,
+    /// The turn the plan was last made or updated in, by its first block.
+    pub plan_turn: Option<usize>,
     /// Context window use in tokens: used, size.
     pub usage: Option<(u64, u64)>,
     /// What the session has cost so far, and in what currency, when the agent says.
@@ -441,6 +443,7 @@ impl Thread {
             supports_steering: false,
             settings: Vec::new(),
             plan: Vec::new(),
+            plan_turn: None,
             usage: None,
             cost: None,
             commands: Vec::new(),
@@ -749,7 +752,14 @@ impl Thread {
                     tool.locations = locations;
                 }
             }
-            Event::Plan(plan) => self.plan = plan,
+            Event::Plan(plan) => {
+                // A new plan, or new steps in it: this turn is where it was made.
+                let texts = |p: &[(Step, String)]| p.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+                if texts(&plan) != texts(&self.plan) {
+                    self.plan_turn = Some(self.turn_start);
+                }
+                self.plan = plan;
+            }
             Event::Settings(settings) => self.settings = settings,
             Event::Usage { used, size, cost } => {
                 self.usage = Some((used, size));

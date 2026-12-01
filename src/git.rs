@@ -1017,12 +1017,61 @@ pub fn checkpoint_text(root: &Path, commit: &str, file: &Path) -> String {
     run(root, &["show", &spec]).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 
+/// A turn's start-to-end patch, of `files` only when any are given.
+fn turn_patch(root: &Path, start: &str, end: &str, files: &[PathBuf]) -> Result<Vec<u8>, String> {
+    let mut cmd = command(root);
+    cmd.args(["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", start, end, "--"]);
+    cmd.args(files);
+    checked(cmd.output())
+}
+
+/// Whether a turn's change to a file is in the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnStage {
+    Staged,
+    Unstaged,
+    /// Neither applies cleanly: partly staged, or tangled with other changes.
+    Unclear,
+}
+
+/// For each file, whether this turn's change to it is staged: the index
+/// takes its patch backwards (staged) or forwards (not yet).
+pub fn turn_stages(root: &Path, start: &str, end: &str, files: &[PathBuf]) -> Vec<(PathBuf, TurnStage)> {
+    use std::io::Write;
+    let check = |patch: &[u8], reverse: bool| {
+        let mut cmd = command(root);
+        cmd.args(["apply", "--cached", "--check", "--whitespace=nowarn"]);
+        if reverse {
+            cmd.arg("-R");
+        }
+        let Ok(mut child) = cmd.arg("-").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else {
+            return false;
+        };
+        let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(patch).is_ok());
+        child.wait().is_ok_and(|s| s.success()) && wrote
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let patch = turn_patch(root, start, end, std::slice::from_ref(file)).ok().filter(|p| !p.is_empty())?;
+            let stage = if check(&patch, true) {
+                TurnStage::Staged
+            } else if check(&patch, false) {
+                TurnStage::Unstaged
+            } else {
+                TurnStage::Unclear
+            };
+            Some((file.clone(), stage))
+        })
+        .collect()
+}
+
 /// Stage only what a turn changed: its start-to-end patch, applied to the
 /// index with a three-way merge, so earlier or later turns' changes to the
 /// same files stay unstaged. `unstage` takes it back out. If Git can't keep
 /// the turns apart, the index is put back as it was and the reason returned.
-pub fn stage_turn(root: &Path, start: &str, end: &str, unstage: bool) -> Result<(), String> {
-    let patch = run(root, &["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", start, end])?;
+pub fn stage_turn(root: &Path, start: &str, end: &str, unstage: bool, files: &[PathBuf]) -> Result<(), String> {
+    let patch = turn_patch(root, start, end, files)?;
     if patch.is_empty() {
         return Ok(());
     }

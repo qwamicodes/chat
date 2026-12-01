@@ -904,7 +904,86 @@ struct Chip {
     selected: bool,
 }
 
+/// Code in a draft, by byte range, as markdown will show it once sent.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CodeSpans {
+    /// `inline` code, backticks included.
+    pub inline: Vec<Range<usize>>,
+    /// Fenced blocks, from the opening ``` line to the end of the closing one
+    /// (or of the text, while the block is still open).
+    pub blocks: Vec<Range<usize>>,
+    /// The ``` lines themselves, and inline code's backticks: drawn quieter.
+    pub marks: Vec<Range<usize>>,
+}
+
+/// Find the code in `text`: fenced blocks first, then single-backtick spans
+/// on the lines outside them.
+pub(super) fn code_spans(text: &str) -> CodeSpans {
+    let mut spans = CodeSpans { inline: Vec::new(), blocks: Vec::new(), marks: Vec::new() };
+    let mut open: Option<usize> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let body = line.trim_end_matches(['\n', '\r']);
+        let fence = body.trim_start().starts_with("```");
+        if fence {
+            spans.marks.push(start..start + body.len());
+            match open.take() {
+                Some(from) => spans.blocks.push(from..start + body.len()),
+                None => open = Some(start),
+            }
+            continue;
+        }
+        if open.is_some() {
+            continue;
+        }
+        // `like this` or ``like `this` ``, on one line: a run of backticks
+        // closes only with a run of the same length, as in markdown.
+        let bytes = body.as_bytes();
+        let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            let n = run_at(i);
+            let mut j = i + n;
+            let mut close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let m = run_at(j);
+                    if m == n {
+                        close = Some(j);
+                        break;
+                    }
+                    j += m;
+                } else {
+                    j += 1;
+                }
+            }
+            match close {
+                Some(j) if j > i + n => {
+                    let (from, to) = (start + i, start + j + n);
+                    spans.inline.push(from..to);
+                    spans.marks.push(from..from + n);
+                    spans.marks.push(to - n..to);
+                    i = j + n;
+                }
+                _ => i += n,
+            }
+        }
+    }
+    if let Some(from) = open {
+        spans.blocks.push(from..text.len());
+    }
+    spans
+}
+
 struct Painted {
+    /// Bands behind the rows of fenced code blocks.
+    code_rows: Vec<Bounds<Pixels>>,
     text: Vec<(Point<Pixels>, ShapedLine)>,
     chips: Vec<Chip>,
     selection: Vec<Bounds<Pixels>>,
@@ -976,7 +1055,10 @@ impl Element for ComposerElement {
             c.chip_boxes.clear();
             let origin = bounds.origin - point(px(0.), c.scroll);
             let text = c.doc.text();
-            let mut painted = Painted { text: Vec::new(), chips: Vec::new(), selection: Vec::new(), caret: None };
+            let mut painted = Painted { code_rows: Vec::new(), text: Vec::new(), chips: Vec::new(), selection: Vec::new(), caret: None };
+            // Code, as it will show once sent: tinted, its backticks quieter.
+            let code = code_spans(text);
+            let in_any = |ranges: &[Range<usize>], a: usize, b: usize| ranges.iter().any(|r| r.start <= a && b <= r.end);
 
             if text.is_empty() {
                 let run = TextRun { len: c.placeholder.len(), font: style.font.clone(), color: rgb(colors.quiet).into(), background_color: None, underline: None, strikethrough: None };
@@ -1000,6 +1082,13 @@ impl Element for ComposerElement {
                     continue;
                 }
                 let top = origin.y + l.line_height * i as f32;
+                // A row inside a fenced block gets a band the composer's width.
+                let row_range = row.fragments.first().map(|f| f.range.start).zip(row.fragments.last().map(|f| f.range.end));
+                if let Some((a, b)) = row_range
+                    && code.blocks.iter().any(|r| r.start <= a && b <= r.end.max(a))
+                {
+                    painted.code_rows.push(Bounds::from_corners(point(bounds.left(), top), point(bounds.right(), top + l.line_height)));
+                }
                 for f in &row.fragments {
                     let at = point(origin.x + f.x, top);
                     match f.chip {
@@ -1032,6 +1121,12 @@ impl Element for ComposerElement {
                             for r in marked.iter().chain(command.iter()) {
                                 cuts.extend([r.start, r.end]);
                             }
+                            for r in code.inline.iter().chain(&code.blocks).chain(&code.marks) {
+                                let r = clip(r.clone());
+                                if !r.is_empty() {
+                                    cuts.extend([r.start, r.end]);
+                                }
+                            }
                             cuts.sort();
                             cuts.dedup();
                             let underline = Some(UnderlineStyle { thickness: px(1.), color: Some(style.color), wavy: false });
@@ -1040,9 +1135,19 @@ impl Element for ComposerElement {
                                 .windows(2)
                                 .map(|w| {
                                     let within = |r: &Option<Range<usize>>| r.as_ref().is_some_and(|r| r.start <= w[0] && w[1] <= r.end);
+                                    let quiet = in_any(&code.marks, w[0], w[1]);
+                                    let inline = in_any(&code.inline, w[0], w[1]);
                                     TextRun {
                                         len: w[1] - w[0],
-                                        color: if within(&command) { pink } else { style.color },
+                                        color: if within(&command) {
+                                            pink
+                                        } else if quiet {
+                                            rgb(colors.quiet).into()
+                                        } else {
+                                            style.color
+                                        },
+                                        // Inline code is tinted as sent messages show it; blocks have their band.
+                                        background_color: (inline && !quiet).then(|| rgb(colors.hover).into()),
                                         underline: if within(&marked) { underline } else { None },
                                         ..base.clone()
                                     }
@@ -1088,6 +1193,9 @@ impl Element for ComposerElement {
         let caret = cx.theme().caret;
         let line_height = text_style(window).line_height;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for b in &painted.code_rows {
+                window.paint_quad(fill(*b, rgb(colors.hover)));
+            }
             for b in &painted.selection {
                 window.paint_quad(fill(*b, selection));
             }
@@ -1111,3 +1219,43 @@ impl Element for ComposerElement {
         });
     }
 }
+
+#[cfg(test)]
+mod code_tests {
+    use super::code_spans;
+
+    #[test]
+    fn finds_inline_code() {
+        let s = code_spans("run `cargo test` then `ls`");
+        assert_eq!(s.inline, vec![4..16, 22..26]);
+        assert!(s.blocks.is_empty());
+        assert!(s.marks.contains(&(4..5)) && s.marks.contains(&(15..16)));
+    }
+
+    #[test]
+    fn finds_fenced_blocks_and_leaves_their_backticks_alone() {
+        let text = "see\n```rust\nlet a = `x`;\n```\nafter `y`";
+        let s = code_spans(text);
+        assert_eq!(s.blocks, vec![4..28]);
+        assert_eq!(&text[s.inline[0].clone()], "`y`", "only code outside the block is inline");
+        assert_eq!(s.inline.len(), 1);
+    }
+
+    #[test]
+    fn an_open_block_runs_to_the_end() {
+        let s = code_spans("```\nstill typing");
+        assert_eq!(s.blocks, vec![0..16]);
+    }
+
+    #[test]
+    fn lone_and_empty_backticks_are_not_code() {
+        let s = code_spans("a ` b and ``");
+        assert!(s.inline.is_empty());
+        // Double backticks hold a single one inside.
+        let text = "use ``a`b`` here";
+        let s = code_spans(text);
+        assert_eq!(s.inline.len(), 1);
+        assert_eq!(&text[s.inline[0].clone()], "``a`b``");
+    }
+}
+

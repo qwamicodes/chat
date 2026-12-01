@@ -59,7 +59,7 @@ impl Workspace {
                 .tooltip(tip)
                 .disabled(busy)
                 .loading(running && !unstage)
-                .on_click(cx.listener(move |s, _, _, cx| s.stage_turn(c.clone(), unstage, cx)))
+                .on_click(cx.listener(move |s, _, _, cx| s.stage_turn(c.clone(), unstage, Vec::new(), cx)))
         };
         let header = row()
             .h(px(32.))
@@ -217,8 +217,8 @@ impl Workspace {
         .detach();
     }
 
-    /// Stage (or unstage) only this turn's changes.
-    fn stage_turn(&mut self, c: TurnChanges, unstage: bool, cx: &mut Context<Self>) {
+    /// Stage (or unstage) only this turn's changes: to `files`, or to every file when none are given.
+    fn stage_turn(&mut self, c: TurnChanges, unstage: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.git_busy {
             return;
         }
@@ -226,21 +226,25 @@ impl Workspace {
         self.turn_staging = Some(key(&c));
         cx.notify();
         let what = if unstage { "Unstage turn" } else { "Stage turn" };
+        // One file: its name says what was staged.
+        let one = (files.len() == 1).then(|| files[0].to_string_lossy().into_owned());
         cx.spawn(async move |this, cx| {
             let root = c.root.clone();
-            let result = cx.background_executor().spawn(async move { git::stage_turn(&c.root, &c.start, &c.end, unstage) }).await;
+            let result = cx.background_executor().spawn(async move { git::stage_turn(&c.root, &c.start, &c.end, unstage, &files) }).await;
             let _ = this.update(cx, |s, cx| {
                 s.git_busy = false;
                 s.turn_staging = None;
                 s.git_revision += 1;
                 match result {
-                    Ok(()) => s.show_notice(
-                        super::toast::ToastKind::Success,
-                        if unstage { "Turn unstaged" } else { "Turn staged" },
-                        Some(if unstage { "Its changes are unstaged again." } else { "Only this turn's changes are staged." }.into()),
-                        None,
-                        cx,
-                    ),
+                    Ok(()) => {
+                        let (title, detail) = match (&one, unstage) {
+                            (Some(file), false) => ("File staged".to_string(), format!("This turn's changes to {file} are staged.")),
+                            (Some(file), true) => ("File unstaged".to_string(), format!("This turn's changes to {file} are unstaged again.")),
+                            (None, false) => ("Turn staged".to_string(), "Only this turn's changes are staged.".to_string()),
+                            (None, true) => ("Turn unstaged".to_string(), "Its changes are unstaged again.".to_string()),
+                        };
+                        s.show_notice(super::toast::ToastKind::Success, title, Some(detail.into()), None, cx)
+                    }
                     Err(error) => s.git_failed(root, what, error, cx),
                 }
                 s.git_diffs.clear();
@@ -249,6 +253,35 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Whether each of a turn's files has its change staged, worked out in
+    /// the background and again whenever the checkout's Git status changes.
+    fn turn_stages(&self, c: &TurnChanges, files: &[PathBuf], cx: &mut Context<Self>) -> HashMap<PathBuf, git::TurnStage> {
+        // What the index holds now, as the last status read saw it.
+        let status = self
+            .git_snapshots
+            .values()
+            .filter_map(|s| s.as_ref().ok())
+            .find(|s| s.root == c.root)
+            .map(|s| s.entries.iter().map(|e| format!("{}{}{:?}{:?}", e.path.display(), e.index as char, e.staged_stat, e.unstaged_stat)).collect::<Vec<_>>().join("|"))
+            .unwrap_or_default();
+        let k = key(c);
+        if let Some((seen, stages)) = self.turn_stage.borrow().get(&k)
+            && *seen == status
+        {
+            return stages.clone().unwrap_or_default();
+        }
+        let stale = self.turn_stage.borrow().get(&k).and_then(|(_, s)| s.clone()).unwrap_or_default();
+        self.turn_stage.borrow_mut().insert(k.clone(), (status.clone(), Some(stale.clone())));
+        let (cache, c, files) = (self.turn_stage.clone(), c.clone(), files.to_vec());
+        cx.spawn(async move |this, cx| {
+            let stages = cx.background_executor().spawn(async move { git::turn_stages(&c.root, &c.start, &c.end, &files) }).await;
+            cache.borrow_mut().insert(k, (status, Some(stages.into_iter().collect())));
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        stale
     }
 
     /// A file as a turn changed it: its text at the turn's start and end.
@@ -315,8 +348,33 @@ impl Workspace {
         {
             self.turn_scroll.scroll_to_item(at);
         }
+        let paths: Vec<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
+        let stages = self.turn_stages(&c, &paths, cx);
+        let busy = self.git_busy;
         let mut blocks: Vec<AnyElement> = Vec::new();
         for (n, (path, counts)) in files.iter().enumerate() {
+            let stage = stages.get(path).copied();
+            let staged = stage == Some(git::TurnStage::Staged);
+            // Ticked: this turn's change to the file is staged, as in the Changes page.
+            let checkbox = {
+                let (c, path) = (c.clone(), path.clone());
+                super::git_panel::tick(colors, ("turn-file-tick", n), staged, !busy)
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(if staged {
+                            "Unstage this turn's changes to this file"
+                        } else {
+                            "Stage only this turn's changes to this file"
+                        })
+                        .build(w, cx)
+                    })
+                    .when(!busy, |s| {
+                        s.on_click(cx.listener(move |s, _, _, cx| {
+                            // Not the header's own click, which folds the file.
+                            cx.stop_propagation();
+                            s.stage_turn(c.clone(), staged, vec![path.clone()], cx);
+                        }))
+                    })
+            };
             let open = !folded(path);
             let full = path.to_string_lossy().into_owned();
             let (name, dir) = split_path(&full);
@@ -340,6 +398,7 @@ impl Workspace {
                 .border_color(rgb(colors.border))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(colors.hover)))
+                .child(checkbox)
                 .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)).flex_shrink_0().text_color(rgb(colors.muted)))
                 .child(
                     row()
@@ -352,6 +411,9 @@ impl Workspace {
                         .child(div().min_w_0().truncate().text_color(rgb(colors.quiet)).child(dir.to_string())),
                 )
                 .children(counts.map(|(a, d)| stat(colors, a, d)))
+                .when(stage == Some(git::TurnStage::Unclear), |s| {
+                    s.child(pill("Partly staged", colors.amber, colors.hover))
+                })
                 .on_click(toggle);
             let body = open.then(|| match counts {
                 None => label(colors, "Binary file: its change can't be shown as text.").px_3().py_2().into_any_element(),
@@ -393,6 +455,18 @@ impl Workspace {
                     .gap_3()
                     .font_family(crate::theme::ui_font())
                     .child(stat(colors, adds, dels))
+                    .child({
+                        // Every file: ticked when all of the turn is staged.
+                        let all = !paths.is_empty() && paths.iter().all(|p| stages.get(p) == Some(&git::TurnStage::Staged));
+                        let c = c.clone();
+                        row()
+                            .id("turn-all-tick")
+                            .gap(px(6.))
+                            .when(!busy, |s| s.cursor_pointer())
+                            .child(super::git_panel::tick(colors, "turn-all-tick-box", all, !busy))
+                            .child(div().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child("All files"))
+                            .when(!busy, |s| s.on_click(cx.listener(move |s, _, _, cx| s.stage_turn(c.clone(), all, Vec::new(), cx))))
+                    })
                     .child(
                         Button::new("turn-fold-all")
                             .xsmall()

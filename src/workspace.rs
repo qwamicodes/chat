@@ -38,6 +38,7 @@ mod toast;
 mod turns;
 mod place;
 mod branch_prompt;
+mod plan_view;
 mod usage;
 pub use terminal::init_terminal_keys;
 pub use syntax::editor_theme;
@@ -127,6 +128,10 @@ pub enum TabKind {
     /// What one agent turn changed: the checkout's root, the turn's start and
     /// end checkpoints, and one file's path in the checkout, or every file.
     TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
+    /// The current thread's plan in full.
+    Plan,
+    /// The commit message in a full-size editor, for the checkout the Changes page shows.
+    CommitMessage,
 }
 
 pub struct Tab {
@@ -372,6 +377,9 @@ pub struct Workspace {
     /// win over what the thread's agent reported until it reports again.
     git_picks: HashMap<(Option<usize>, PathBuf), PathBuf>,
     commit_message: Entity<InputState>,
+    /// The commit field fills the height it's given (a sized box, or the
+    /// commit message tab) rather than growing with its text.
+    commit_input_fixed: bool,
     clear_commit_message: Option<String>,
     /// An undone commit's message, to put back in an empty commit box.
     restore_commit_message: Option<String>,
@@ -397,6 +405,11 @@ pub struct Workspace {
     turn_texts: Rc<RefCell<HashMap<(String, String, PathBuf), Option<(String, String)>>>>,
     /// The turn whose changes are being staged.
     turn_staging: Option<(String, String)>,
+    /// Whether each turn's files have their changes staged, with the Git
+    /// status they were worked out for.
+    turn_stage: Rc<RefCell<HashMap<(String, String), (String, Option<HashMap<PathBuf, crate::git::TurnStage>>)>>>,
+    /// Helper agents' explanations of plans and their steps.
+    plan_explains: HashMap<plan_view::ExplainKey, plan_view::Explained>,
     /// A `%` message waiting for its branch to be named and made.
     branch_pending: Option<branch_prompt::Pending>,
     /// Text to put back in the composer on the next frame.
@@ -571,6 +584,7 @@ impl Workspace {
         .detach();
         let settings = Settings::load();
         let commit_message = git_panel::commit_input(settings.commit_box_height.is_some(), window, cx);
+        let commit_input_fixed = settings.commit_box_height.is_some();
         let mut projects = vec![Project::chats()];
         projects.extend(settings.projects.iter().filter(|p| p.path.is_dir()).cloned().map(Project::open));
         let mut next_thread = 0;
@@ -669,6 +683,7 @@ impl Workspace {
             toast_count: 0,
             git_picks: HashMap::new(),
             commit_message,
+            commit_input_fixed,
             clear_commit_message: None,
             restore_commit_message: None,
             commit_writing: None,
@@ -681,8 +696,10 @@ impl Workspace {
             turn_files: Rc::default(),
             turn_texts: Rc::default(),
             turn_staging: None,
+            turn_stage: Rc::default(),
             turn_revert_armed: None,
             branch_pending: None,
+            plan_explains: HashMap::new(),
             refill_composer: None,
             turn_folded: HashSet::new(),
             turn_reveal: RefCell::default(),
@@ -2538,6 +2555,20 @@ impl Render for Workspace {
         }
         if std::mem::take(&mut self.clear_composer) {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        // The commit field fills the tab while it's open, and the box when it's sized.
+        let fixed = self.tabs.iter().any(|t| t.kind == TabKind::CommitMessage) || self.settings.commit_box_height.is_some();
+        if fixed != self.commit_input_fixed {
+            self.commit_input_fixed = fixed;
+            let text = self.commit_message.read(cx).value().to_string();
+            let focused = self.commit_message.read(cx).focus_handle(cx).is_focused(window);
+            self.commit_message = git_panel::commit_input(fixed, window, cx);
+            self.commit_message.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+                if focused {
+                    s.focus(window, cx);
+                }
+            });
         }
         if let Some(draft) = self.refill_composer.take() {
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));

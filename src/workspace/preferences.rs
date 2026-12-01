@@ -64,14 +64,16 @@ pub enum Section {
     Appearance,
     Editor,
     Chat,
+    Git,
 }
 impl Section {
-    const ALL: [Section; 3] = [Section::Appearance, Section::Editor, Section::Chat];
+    const ALL: [Section; 4] = [Section::Appearance, Section::Editor, Section::Chat, Section::Git];
     fn title(self) -> &'static str {
         match self {
             Section::Appearance => "Appearance",
             Section::Editor => "Editor",
             Section::Chat => "Chat",
+            Section::Git => "Git",
         }
     }
     fn icon(self) -> IconName {
@@ -79,6 +81,7 @@ impl Section {
             Section::Appearance => IconName::Palette,
             Section::Editor => IconName::File,
             Section::Chat => IconName::Bot,
+            Section::Git => IconName::GitHub,
         }
     }
 }
@@ -615,6 +618,13 @@ impl Workspace {
                 self.notifications_switch(cx).into_any_element(),
             ),
             row(
+                Git,
+                "Commits",
+                "Commit message instructions",
+                "The rules the ✦ button's agent follows when it writes a commit message: a file of your own, such as a shared AGENTS.md, read fresh each time, or Chat's own. Empty, it writes Conventional Commits.",
+                self.commit_instructions_control(cx).into_any_element(),
+            ),
+            row(
                 Chat,
                 "Missions",
                 "Missions",
@@ -623,6 +633,83 @@ impl Workspace {
             ),
         ]);
         rows
+    }
+
+    /// Where the commit message rules come from, and buttons to edit or change it.
+    fn commit_instructions_control(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let path = self.settings.commit_instructions_path();
+        let custom = self.settings.commit_instructions.is_some();
+        let shown = path.as_deref().map(crate::model::tilde).unwrap_or_else(|| "No settings folder".into());
+        let state = if self.settings.commit_instructions_text().is_some() { "In use" } else if custom { "File is empty or missing" } else { "Not written yet" };
+        col()
+            .w(px(CONTROL))
+            .gap(px(6.))
+            .child(div().truncate().font_family(mono()).text_size(px(crate::theme::scaled_mono(11.5))).child(shown))
+            .child(label(colors, state).text_size(px(crate::theme::scaled_ui(11.5))))
+            .child(
+                row()
+                    .gap_1()
+                    .child(
+                        Button::new("commit-rules-edit")
+                            .xsmall()
+                            .label("Edit")
+                            .tooltip("Open the rules file to edit; Chat's own is made with a starting template")
+                            .on_click(cx.listener(|s, _, window, cx| s.edit_commit_instructions(window, cx))),
+                    )
+                    .child(
+                        Button::new("commit-rules-pick")
+                            .xsmall()
+                            .ghost()
+                            .label("Choose file…")
+                            .tooltip("Use another file's rules, such as ~/.config/zed/AGENTS.md")
+                            .on_click(cx.listener(|s, _, window, cx| s.pick_commit_instructions(window, cx))),
+                    )
+                    .when(custom, |s| {
+                        s.child(
+                            Button::new("commit-rules-reset")
+                                .xsmall()
+                                .ghost()
+                                .label("Use Chat's own")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.settings.commit_instructions = None;
+                                    let _ = s.settings.save();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// Open the commit rules file, making Chat's own from a template first.
+    fn edit_commit_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.settings.commit_instructions_path() else { return };
+        if self.settings.commit_instructions.is_none() && !path.exists() {
+            let template = "Commit messages follow Conventional Commits: `type(scope): summary`, lowercase, imperative, \
+no trailing period, at most 72 characters; the scope only when one area clearly owns the change.\n\n\
+Add a body after a blank line only when the subject can't carry the why, as bullets, wrapped at 72 columns.\n";
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, template);
+        }
+        self.close_prefs(window, cx);
+        self.open(TabKind::File(path), cx);
+    }
+
+    /// Pick another file to take the commit rules from.
+    fn pick_commit_instructions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use these rules".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |s, cx| {
+                s.settings.commit_instructions = Some(path);
+                let _ = s.settings.save();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The sidebar: search, then a row per section.

@@ -159,6 +159,10 @@ pub struct Settings {
     /// Where the window was left, to open there again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<LastPlace>,
+    /// A file of rules the commit message writer follows, such as a shared
+    /// AGENTS.md; without one, Chat's own `commit-instructions.md` if written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_instructions: Option<PathBuf>,
 }
 
 /// Where things were left: the project on show, each project's thread and
@@ -197,6 +201,7 @@ pub enum LastTab {
     Terminal { cwd: PathBuf },
     Commits { root: PathBuf },
     TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
+    Plan,
 }
 
 /// Setting choices as (id, value).
@@ -219,6 +224,19 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// The file the commit message writer takes its rules from: the one
+    /// picked, else Chat's own in the settings folder.
+    pub fn commit_instructions_path(&self) -> Option<PathBuf> {
+        self.commit_instructions.clone().or_else(|| dir().map(|d| d.join("commit-instructions.md")))
+    }
+
+    /// The rules in that file, when it has any.
+    pub fn commit_instructions_text(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.commit_instructions_path()?).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
+    }
+
     pub fn load() -> Self {
         let mut settings = dir()
             .and_then(|d| std::fs::read(d.join("settings.json")).ok())

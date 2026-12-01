@@ -27,7 +27,8 @@ fn keep(kind: &TabKind) -> Option<LastTab> {
         TabKind::TurnDiff { root, start, end, path } => {
             LastTab::TurnDiff { root: root.clone(), start: start.clone(), end: end.clone(), path: path.clone() }
         }
-        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) => return None,
+        TabKind::Plan => LastTab::Plan,
+        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::CommitMessage => return None,
     })
 }
 
@@ -39,6 +40,7 @@ fn reopen(tab: &LastTab) -> Option<TabKind> {
         LastTab::GitDiff { path, staged } => TabKind::GitDiff(path.clone(), *staged),
         LastTab::Terminal { cwd } => TabKind::Terminal(cwd.clone()).filter_exists(cwd)?,
         LastTab::Commits { root } => TabKind::Commits(root.clone()).filter_exists(root)?,
+        LastTab::Plan => TabKind::Plan,
         LastTab::TurnDiff { root, start, end, path } => {
             TabKind::TurnDiff { root: root.clone(), start: start.clone(), end: end.clone(), path: path.clone() }.filter_exists(root)?
         }

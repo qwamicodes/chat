@@ -179,12 +179,17 @@ impl Workspace {
             _ => col(),
         };
         let mut plan = col();
-        for (step, text) in &thread.plan {
+        for (n, (step, text)) in thread.plan.iter().enumerate() {
             plan = plan.child(
                 row()
+                    .id(("plan-step", n))
                     .h(px(26.))
                     .px_3()
                     .gap_2()
+                    // The plan in full, in a tab.
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .on_click(cx.listener(|s, _, _, cx| s.open(TabKind::Plan, cx)))
                     .child(match step {
                         Step::Done => icon(IconName::CircleCheck).text_color(rgb(colors.green)).into_any_element(),
                         // Nothing is in progress once the turn has ended.
@@ -284,7 +289,15 @@ impl Workspace {
             .when(!thread.plan.is_empty(), |s| {
                 let total = thread.plan.len();
                 let done = thread.plan.iter().filter(|(step, _)| *step == Step::Done).count();
-                s.child(section(colors, format!("Plan · {done} of {total} done"), None)).child(plan)
+                s.child(
+                    div()
+                        .id("plan-heading")
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .on_click(cx.listener(|s, _, _, cx| s.open(TabKind::Plan, cx)))
+                        .child(section(colors, format!("Plan · {done} of {total} done"), None)),
+                )
+                .child(plan)
             })
             .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))

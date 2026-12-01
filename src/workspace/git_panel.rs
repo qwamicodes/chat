@@ -76,6 +76,17 @@ fn operation_name(operation: &Operation) -> &'static str {
     }
 }
 
+/// What the agent is asked when the user has rules of their own: those rules,
+/// instead of the built-in conventions, around the changes.
+fn commit_prompt_with(rules: &str, changes: &str) -> String {
+    format!(
+        "Write a git commit message for the changes below, following these rules exactly. Where they speak of staging, \
+splitting, warnings or other replies, ignore that: this is only about the message itself.\n\n<rules>\n{rules}\n</rules>\n\n\
+Answer from the diff alone; don't run tools or read files. Reply with the commit message only: no preamble, \
+no quotes, no code fences.\n\n<changes>\n{changes}\n</changes>"
+    )
+}
+
 /// What the agent is asked, around the changes.
 fn commit_prompt(changes: &str) -> String {
     format!(
@@ -101,7 +112,7 @@ fn tidy_commit_message(reply: &str) -> Option<String> {
 }
 
 /// A checkbox: on under Staged, off under Unstaged.
-fn tick(colors: Palette, id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
+pub(super) fn tick(colors: Palette, id: impl Into<ElementId>, on: bool, enabled: bool) -> Stateful<Div> {
     row()
         .id(id)
         .size(px(14.))
@@ -460,6 +471,8 @@ impl Workspace {
         let Some(spec) = self.settings.agents.get(self.settings.agent).cloned() else {
             return;
         };
+        // The user's own rules, read fresh each time, else the built-in ones.
+        let rules = self.settings.commit_instructions_text();
         let task = cx.spawn({
             let folder = folder.clone();
             async move |this, cx| {
@@ -467,7 +480,11 @@ impl Workspace {
                     .background_executor()
                     .spawn(async move {
                         let changes = git::changes_for_message(&root, 60_000)?;
-                        let reply = crate::agent::ask_once(spec, root, commit_prompt(&changes)).await?;
+                        let prompt = match &rules {
+                            Some(rules) => commit_prompt_with(rules, &changes),
+                            None => commit_prompt(&changes),
+                        };
+                        let reply = crate::agent::ask_once(spec, root, prompt).await?;
                         tidy_commit_message(&reply).ok_or_else(|| "The agent didn't write a message".to_string())
                     })
                     .await;
@@ -733,6 +750,94 @@ impl Workspace {
         .detach();
     }
 
+    /// The commit message full size, as Zed opens it: the checkout's branch
+    /// and what's staged above, the message filling the tab, and writing it
+    /// with the agent or committing below.
+    pub(super) fn commit_tab_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let Some(snapshot) = self.git_snapshot() else {
+            return empty(colors, Glyph::Branch, "No Git checkout", "Open a project in Git to write a commit.").into_any_element();
+        };
+        let staged = snapshot.entries.iter().filter(|e| e.staged()).count();
+        let message = !self.commit_message.read(cx).value().trim().is_empty();
+        let conflicted = snapshot.entries.iter().any(|e| e.conflict());
+        let amending = self.amend && snapshot.last_commit.is_some() && !snapshot.pushed();
+        let can_commit = !self.git_busy && message && !conflicted && staged > 0 && !amending;
+        let writing = self.commit_writing.is_some();
+        let can_write = writing || (!self.git_busy && !conflicted && !snapshot.entries.is_empty());
+        let rules = if self.settings.commit_instructions_text().is_some() { "Writes by your rules" } else { "Writes Conventional Commits" };
+        let staged_label = match staged {
+            0 => "Nothing staged".to_string(),
+            1 => "1 file staged".to_string(),
+            n => format!("{n} files staged"),
+        };
+        col()
+            .size_full()
+            .child(
+                row()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(branch_chip(colors, snapshot.branch.clone()))
+                    .child(label(colors, staged_label))
+                    .child(div().flex_1())
+                    .when(amending, |s| s.child(label(colors, "Amending: finish it in the Changes panel"))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_6()
+                    .py_4()
+                    .font_family(mono())
+                    .text_size(px(crate::theme::mono_size()))
+                    .child(
+                        Input::new(&self.commit_message)
+                            .appearance(false)
+                            .p_0()
+                            .h_full()
+                            .font_family(mono())
+                            .text_size(px(crate::theme::mono_size())),
+                    ),
+            )
+            .child(
+                row()
+                    .h(px(48.))
+                    .flex_shrink_0()
+                    .px_4()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        Button::new("commit-tab-write")
+                            .small()
+                            .ghost()
+                            .icon(Glyph::Sparkle)
+                            .label(if writing { "Writing… click to stop" } else { "Write with agent" })
+                            .tooltip(rules)
+                            .disabled(!can_write)
+                            .on_click(cx.listener(|s, _, _, cx| s.write_commit_message(cx))),
+                    )
+                    .child(label(colors, rules).text_size(px(crate::theme::scaled_ui(11.5))))
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("commit-tab-commit")
+                            .small()
+                            .primary()
+                            .label(if self.git_running == Some(GitRunning::Commit) { "Committing…" } else { "Commit" })
+                            .disabled(!can_commit)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let message = s.commit_message.read(cx).value().to_string();
+                                s.git_operation(Operation::Commit(message), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn worktree_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
         let reported = self.current_thread().and_then(|t| t.worktrees.get(folder)).cloned();
         let main = snapshot.worktrees.first().is_none_or(|w| w.path == snapshot.root);
@@ -792,17 +897,8 @@ impl Workspace {
     /// Give the commit box a height (`None` lets it grow with its text again),
     /// swapping the field's mode to match while keeping what was typed.
     fn set_commit_height(&mut self, height: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        if height.is_some() != self.settings.commit_box_height.is_some() {
-            let text = self.commit_message.read(cx).value().to_string();
-            let focused = self.commit_message.read(cx).focus_handle(cx).is_focused(window);
-            self.commit_message = commit_input(height.is_some(), window, cx);
-            self.commit_message.update(cx, |s, cx| {
-                s.set_value(text, window, cx);
-                if focused {
-                    s.focus(window, cx);
-                }
-            });
-        }
+        // The field changes between growing and filling on the next frame.
+        let _ = window;
         self.settings.commit_box_height = height;
         self.commit_height_unsaved = true;
         cx.notify();
@@ -1379,8 +1475,25 @@ impl Workspace {
                         }
                     })),
             )
-            .child(
+            .child(if self.tabs.iter().any(|t| t.kind == TabKind::CommitMessage) {
+                // One field, shown where it's being edited: the tab, while open.
+                row()
+                    .id("commit-in-tab")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_color(rgb(colors.muted))
+                    .hover(|s| s.text_color(rgb(colors.text)))
+                    .child(icon(IconName::Maximize).size(px(13.)))
+                    .child(div().text_size(px(crate::theme::scaled_ui(12.5))).child("Editing in the Commit message tab"))
+                    .on_click(cx.listener(|s, _, _, cx| s.open(TabKind::CommitMessage, cx)))
+            } else {
                 div()
+                    .id("commit-field")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .px(px(14.))
@@ -1396,8 +1509,23 @@ impl Workspace {
                             .font_family(mono())
                             .text_size(px(crate::theme::mono_size()))
                             .when(height.is_some(), |s| s.h(relative(1.))),
-                    ),
-            )
+                    )
+                    // Open it full size, as Zed does.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .child(
+                                Button::new("commit-expand")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Maximize)
+                                    .tooltip("Edit the commit message full size")
+                                    .on_click(cx.listener(|s, _, _, cx| s.open(TabKind::CommitMessage, cx))),
+                            ),
+                    )
+            })
             .child(
                 row()
                     .h(px(40.))

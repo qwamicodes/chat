@@ -71,6 +71,8 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::Chat => Glyph::Message.into(),
         TabKind::File(_) => Glyph::FileCode.into(),
         TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::TurnDiff { .. } => Glyph::FileDiff.into(),
+        TabKind::Plan => Glyph::CircleDashed.into(),
+        TabKind::CommitMessage => Glyph::Branch.into(),
         TabKind::Terminal(_) => Glyph::Terminal.into(),
         TabKind::ServerLog(..) => Glyph::Zap.into(),
         TabKind::GitOutput(_) => Glyph::Branch.into(),
@@ -951,6 +953,8 @@ impl Workspace {
                     (name.to_string(), "Turn".to_string())
                 }
                 TabKind::TurnDiff { path: None, .. } => ("Turn changes".to_string(), String::new()),
+                TabKind::Plan => ("Plan".to_string(), String::new()),
+                TabKind::CommitMessage => ("Commit message".to_string(), String::new()),
             };
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
@@ -966,6 +970,8 @@ impl Workspace {
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
                     TabKind::TurnDiff { root, path: Some(path), .. } => format!("One turn's changes · {}", full(&root.join(path))),
                     TabKind::TurnDiff { root, path: None, .. } => format!("Everything one turn changed · {}", full(root)),
+                    TabKind::Plan => "This thread's plan".to_string(),
+                    TabKind::CommitMessage => "The commit message, full size".to_string(),
                     TabKind::Browser(id) => match self.browsers.get(id) {
                         Some(Ok(b)) => b.read(cx).url.clone(),
                         _ => "Browser".to_string(),
@@ -1107,7 +1113,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::TurnDiff { .. } => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::TurnDiff { .. } | TabKind::Plan | TabKind::CommitMessage => None,
         }
     }
 
@@ -1126,6 +1132,8 @@ impl Workspace {
             TabKind::Commits(root) => return self.history_view(root, window, cx),
             TabKind::TurnDiff { root, start, end, path: Some(path) } => return self.turn_diff_view(root, start, end, path, window, cx),
             TabKind::TurnDiff { root, start, end, path: None } => return self.turn_all_view(root, start, end, window, cx),
+            TabKind::Plan => return self.plan_view(window, cx),
+            TabKind::CommitMessage => return self.commit_tab_view(cx),
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {
