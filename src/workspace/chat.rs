@@ -1096,7 +1096,7 @@ impl Workspace {
         (files > 0).then_some((files, adds, dels))
     }
 
-    fn changes_card(&self, colors: Palette, files: usize, adds: usize, dels: usize, cx: &mut Context<Self>) -> Div {
+    fn changes_card(&self, colors: Palette, files: usize, adds: usize, dels: usize, all_turns: Option<TabKind>, cx: &mut Context<Self>) -> Div {
         card(colors).mt_2().child(
             row()
                 .h(px(40.))
@@ -1107,7 +1107,21 @@ impl Workspace {
                 .child(div().font_weight(FontWeight::MEDIUM).child(format!("{files} file{} changed", if files == 1 { "" } else { "s" })))
                 .child(stat(colors, adds as u32, dels as u32))
                 .child(div().flex_1())
-                .child(
+                .children(all_turns.map(|tab| {
+                    row()
+                        .id("see-all-turns")
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(5.))
+                        .text_size(px(crate::theme::scaled_ui(12.5)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.hover)))
+                        .child("See diff")
+                        .tooltip(|w, cx| Tooltip::new("Every turn's changes in this thread, to review and stage").build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| s.open(tab.clone(), cx)))
+                }))
+                // Opens the Changes page; already showing, there's nothing to open.
+                .when(!(self.side_open && self.side == Side::Changes), |s| s.child(
                     row()
                         .id("review-changes")
                         .h(px(26.))
@@ -1124,7 +1138,7 @@ impl Workspace {
                             s.side_open = true;
                             cx.notify();
                         })),
-                ),
+                )),
         )
     }
 
@@ -1437,7 +1451,22 @@ impl Workspace {
         if thread.state == ThreadState::Done
             && let Some((files, adds, dels)) = self.thread_uncommitted(thread, cx)
         {
-            list = list.child(self.changes_card(colors, files, adds, dels, cx));
+            // Every turn at once: from before the first to after the latest.
+            let snapshots: Vec<&crate::model::TurnChanges> = thread
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::TurnEnded { changes: Some(c), .. } => Some(c),
+                    _ => None,
+                })
+                .collect();
+            let span = match (snapshots.first(), snapshots.last()) {
+                (Some(first), Some(last)) if first.root == last.root => {
+                    Some(TabKind::TurnDiff { root: last.root.clone(), start: first.start.clone(), end: last.end.clone(), path: None })
+                }
+                _ => None,
+            };
+            list = list.child(self.changes_card(colors, files, adds, dels, span, cx));
         }
         let transcript = if thread.blocks.is_empty() && thread.problem.is_none() {
             col()

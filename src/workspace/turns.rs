@@ -5,7 +5,7 @@
 use super::panes::{LineSource, pane_header};
 use super::ui::*;
 use super::*;
-use crate::{git, icons::Glyph, model::TurnChanges};
+use crate::{git, icons::Glyph, model::{Block, TurnChanges}};
 use gpui_component::{
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -13,6 +13,15 @@ use gpui_component::{
 
 /// A turn's files, with lines added and removed: `None` while being read.
 pub(super) type TurnFiles = Option<Result<Vec<(PathBuf, Option<(u32, u32)>)>, String>>;
+
+/// A file that wouldn't stage (or unstage) on its own: what would take it.
+pub(super) enum Overlap {
+    Looking(#[allow(dead_code)] Task<()>),
+    /// Joining on these turns would: their start and end checkpoints, said in words.
+    Fits { span: (String, String), label: String, unstage: bool },
+    /// Nothing would, short of the Changes panel.
+    NoFit { unstage: bool },
+}
 
 /// The most files a card lists before saying how many more there are.
 const FILES_SHOWN: usize = 12;
@@ -217,34 +226,59 @@ impl Workspace {
         .detach();
     }
 
-    /// Stage (or unstage) only this turn's changes: to `files`, or to every file when none are given.
+    /// The turns of the thread `c` belongs to, in order, each with the start
+    /// of the message that began it, and where `c` starts and ends among
+    /// them (they differ when `c` covers a run of turns).
+    fn thread_turns(&self, c: &TurnChanges) -> Option<(Vec<(TurnChanges, String)>, usize, usize)> {
+        for t in self.projects.iter().flat_map(|p| &p.threads) {
+            let mut turns = Vec::new();
+            let mut asked = String::new();
+            for block in &t.blocks {
+                match block {
+                    Block::User(m) => asked = m.text.lines().next().unwrap_or_default().chars().take(48).collect(),
+                    Block::TurnEnded { changes: Some(ch), .. } if ch.root == c.root => turns.push((ch.clone(), asked.clone())),
+                    _ => {}
+                }
+            }
+            let first = turns.iter().position(|(ch, _)| ch.start == c.start);
+            let last = turns.iter().position(|(ch, _)| ch.end == c.end);
+            if let (Some(first), Some(last)) = (first, last) {
+                return Some((turns, first, last));
+            }
+        }
+        None
+    }
+
+    /// Stage (or unstage) only this turn's changes: to `files`, or to every
+    /// file when none are given. Files that overlap another turn's change are
+    /// left alone, and the smallest run of turns that would take them is
+    /// looked for, to offer under each in the review. `origin` is the turn the
+    /// review shows, when `c` is a wider run picked to get past an overlap.
     fn stage_turn(&mut self, c: TurnChanges, unstage: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stage_turn_from(c.clone(), c, unstage, files, cx)
+    }
+
+    fn stage_turn_from(&mut self, origin: TurnChanges, c: TurnChanges, unstage: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.git_busy {
             return;
         }
         self.git_busy = true;
-        self.turn_staging = Some(key(&c));
+        self.turn_staging = Some(key(&origin));
         cx.notify();
         let what = if unstage { "Unstage turn" } else { "Stage turn" };
-        // One file: its name says what was staged.
-        let one = (files.len() == 1).then(|| files[0].to_string_lossy().into_owned());
         cx.spawn(async move |this, cx| {
             let root = c.root.clone();
-            let result = cx.background_executor().spawn(async move { git::stage_turn(&c.root, &c.start, &c.end, unstage, &files) }).await;
+            let (job, job_files) = (c.clone(), files.clone());
+            let result = cx
+                .background_executor()
+                .spawn(async move { git::stage_turn(&job.root, &job.start, &job.end, unstage, &job_files) })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.git_busy = false;
                 s.turn_staging = None;
                 s.git_revision += 1;
                 match result {
-                    Ok(()) => {
-                        let (title, detail) = match (&one, unstage) {
-                            (Some(file), false) => ("File staged".to_string(), format!("This turn's changes to {file} are staged.")),
-                            (Some(file), true) => ("File unstaged".to_string(), format!("This turn's changes to {file} are unstaged again.")),
-                            (None, false) => ("Turn staged".to_string(), "Only this turn's changes are staged.".to_string()),
-                            (None, true) => ("Turn unstaged".to_string(), "Its changes are unstaged again.".to_string()),
-                        };
-                        s.show_notice(super::toast::ToastKind::Success, title, Some(detail.into()), None, cx)
-                    }
+                    Ok(outcome) => s.staged_turn(&origin, &c, unstage, outcome, cx),
                     Err(error) => s.git_failed(root, what, error, cx),
                 }
                 s.git_diffs.clear();
@@ -253,6 +287,139 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// After staging: fold what went in (as GitHub folds a viewed file), say
+    /// what happened, and for each file that overlapped, find what would take it.
+    fn staged_turn(&mut self, origin: &TurnChanges, c: &TurnChanges, unstage: bool, outcome: git::StageOutcome, cx: &mut Context<Self>) {
+        let k = key(origin);
+        for path in &outcome.done {
+            self.turn_overlaps.remove(&(k.0.clone(), k.1.clone(), path.clone()));
+            let fold = (k.0.clone(), k.1.clone(), path.clone());
+            if unstage {
+                self.turn_folded.remove(&fold);
+            } else {
+                self.turn_folded.insert(fold);
+            }
+        }
+        let verb = if unstage { "unstaged" } else { "staged" };
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        match (outcome.done.len(), outcome.overlapping.len()) {
+            (0, 0) => {}
+            (d, 0) => {
+                let detail = if d == 1 { format!("{} is {verb}.", outcome.done[0].display()) } else { format!("Only these changes are {verb}.") };
+                self.show_notice(super::toast::ToastKind::Success, format!("{d} file{} {verb}", plural(d)), Some(detail.into()), None, cx);
+            }
+            (d, o) => self.show_notice(
+                super::toast::ToastKind::Info,
+                if d == 0 { format!("Not {verb}: overlaps other turns") } else { format!("{d} {verb}, {o} overlap other turns") },
+                Some(format!("{o} file{} share lines with another turn's change. The review says what would take {}.", plural(o), if o == 1 { "it" } else { "them" }).into()),
+                None,
+                cx,
+            ),
+        }
+        if outcome.overlapping.is_empty() {
+            return;
+        }
+        // The runs of turns to try, smallest first: earlier turns joined on
+        // to stage; later ones joined on to unstage.
+        let (spans, labels): (Vec<(String, String)>, Vec<String>) = match self.thread_turns(c) {
+            Some((turns, first, last)) => {
+                let number = |i: usize, asked: &str| if asked.is_empty() { format!("turn {}", i + 1) } else { format!("turn {} (\u{201c}{asked}\u{201d})", i + 1) };
+                if unstage {
+                    (last + 1..turns.len())
+                        .map(|j| ((c.start.clone(), turns[j].0.end.clone()), format!("{} up to {}", number(first, &turns[first].1), number(j, &turns[j].1))))
+                        .unzip()
+                } else {
+                    (0..first)
+                        .rev()
+                        .map(|j| ((turns[j].0.start.clone(), c.end.clone()), format!("{} up to {}", number(j, &turns[j].1), number(last, &turns[last].1))))
+                        .unzip()
+                }
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        for path in outcome.overlapping {
+            let note = (k.0.clone(), k.1.clone(), path.clone());
+            let (root, spans_for, labels_for) = (c.root.clone(), spans.clone(), labels.clone());
+            let task = cx.spawn({
+                let note = note.clone();
+                async move |this, cx| {
+                    let (job_root, job_path, job_spans) = (root.clone(), path.clone(), spans_for.clone());
+                    let fit = cx.background_executor().spawn(async move { git::fitting_span(&job_root, &job_path, &job_spans, unstage) }).await;
+                    let _ = this.update(cx, |s, cx| {
+                        let found = fit.map(|i| Overlap::Fits { span: spans_for[i].clone(), label: labels_for[i].clone(), unstage });
+                        s.turn_overlaps.insert(note, found.unwrap_or(Overlap::NoFit { unstage }));
+                        cx.notify();
+                    });
+                }
+            });
+            self.turn_overlaps.insert(note, Overlap::Looking(task));
+        }
+    }
+
+    /// Under a file that overlapped: why, and what would take it.
+    fn overlap_note(&self, colors: Palette, origin: &TurnChanges, n: usize, path: &Path, cx: &mut Context<Self>) -> Option<Div> {
+        let k = key(origin);
+        let note = (k.0.clone(), k.1.clone(), path.to_owned());
+        let overlap = self.turn_overlaps.get(&note)?;
+        let dismiss = {
+            let note = note.clone();
+            Button::new(("overlap-dismiss", n)).xsmall().ghost().label("Dismiss").on_click(cx.listener(move |s, _, _, cx| {
+                s.turn_overlaps.remove(&note);
+                cx.notify();
+            }))
+        };
+        let (text, action): (String, Option<AnyElement>) = match overlap {
+            Overlap::Looking(_) => ("This file shares lines with another turn's change. Looking for the turns that would take it…".into(), None),
+            Overlap::Fits { span, label, unstage } => {
+                let (origin, span, unstage) = (origin.clone(), span.clone(), *unstage);
+                let path = path.to_owned();
+                let verb = if unstage { "Unstage" } else { "Stage" };
+                (
+                    if unstage {
+                        format!("A later turn's change to the same lines is staged on top of this one, so it can't come out alone. {verb} {label} together.")
+                    } else {
+                        format!("This change builds on an earlier turn's change to the same lines, so it can't go in alone. {verb} {label} together.")
+                    },
+                    Some(
+                        Button::new(("overlap-fix", n))
+                            .xsmall()
+                            .label(format!("{verb} together"))
+                            .disabled(self.git_busy)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let wider = TurnChanges { root: origin.root.clone(), start: span.0.clone(), end: span.1.clone(), reverted: false };
+                                s.stage_turn_from(origin.clone(), wider, unstage, vec![path.clone()], cx);
+                            }))
+                            .into_any_element(),
+                    ),
+                )
+            }
+            Overlap::NoFit { unstage } => (
+                format!(
+                    "Git can't {} this file's change apart from what's in the staging area. Use the Changes panel to stage it by hand, or {} the other changes to it first.",
+                    if *unstage { "unstage" } else { "stage" },
+                    if *unstage { "unstage" } else { "stage" }
+                ),
+                None,
+            ),
+        };
+        Some(
+            row()
+                .items_start()
+                .mx_3()
+                .my_2()
+                .p_2()
+                .gap_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(colors.amber))
+                .bg(rgb(colors.hover))
+                .child(icon(IconName::TriangleAlert).size(px(13.)).mt(px(2.)).flex_shrink_0().text_color(rgb(colors.amber)))
+                .child(div().flex_1().min_w_0().text_size(px(crate::theme::scaled_ui(12.5))).line_height(relative(1.45)).child(text))
+                .children(action)
+                .child(dismiss),
+        )
     }
 
     /// Whether each of a turn's files has its change staged, worked out in
@@ -326,16 +493,138 @@ impl Workspace {
         None
     }
 
-    /// Everything a turn changed in one tab, as T3 Code shows it: every file
-    /// stacked, each drawn as the Changes page draws a diff (colours, change
-    /// bars, line numbers), under a header that folds it away.
+    /// A file's header in the turn tab: its checkbox, fold arrow, path and
+    /// counts. Clicking folds it; right-clicking copies its path. `sticky`
+    /// draws the copy pinned over the top while its file is read.
+    #[allow(clippy::too_many_arguments)]
+    fn turn_file_header(&self, colors: Palette, c: &TurnChanges, n: usize, path: &Path, counts: Option<(u32, u32)>, stage: Option<git::TurnStage>, sticky: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let k = key(c);
+        let busy = self.git_busy;
+        let staged = stage == Some(git::TurnStage::Staged);
+        let open = !self.turn_folded.contains(&(k.0.clone(), k.1.clone(), path.to_owned()));
+        let tag = if sticky { "sticky" } else { "file" };
+        // Ticked: this turn's change to the file is staged, as in the Changes page.
+        let checkbox = {
+            let (c, path) = (c.clone(), path.to_owned());
+            super::git_panel::tick(colors, (SharedString::from(format!("turn-{tag}-tick")), n), staged, !busy)
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(if staged { "Unstage this turn's changes to this file" } else { "Stage only this turn's changes to this file" })
+                        .build(w, cx)
+                })
+                .when(!busy, |s| {
+                    s.on_click(cx.listener(move |s, _, _, cx| {
+                        // Not the header's own click, which folds the file.
+                        cx.stop_propagation();
+                        s.stage_turn(c.clone(), staged, vec![path.clone()], cx);
+                    }))
+                })
+        };
+        let full = path.to_string_lossy().into_owned();
+        let (name, dir) = split_path(&full);
+        let toggle = {
+            let fold = (k.0.clone(), k.1.clone(), path.to_owned());
+            cx.listener(move |s, _, _, cx| {
+                if !s.turn_folded.remove(&fold) {
+                    s.turn_folded.insert(fold.clone());
+                }
+                cx.notify();
+            })
+        };
+        // As in Zed: a right-click on the path copies it, to mention in the chat.
+        let copy = {
+            let full = full.clone();
+            cx.listener(move |s, _: &MouseDownEvent, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                s.show_notice(super::toast::ToastKind::Success, "Path copied", Some(full.clone().into()), None, cx);
+            })
+        };
+        row()
+            .id((SharedString::from(format!("turn-{tag}")), n))
+            .h(px(32.))
+            .px_3()
+            .gap_2()
+            .bg(rgb(colors.panel))
+            .border_b_1()
+            .when(n > 0 || sticky, |s| s.border_t_1())
+            .border_color(rgb(colors.border))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(colors.hover)))
+            .child(checkbox)
+            .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)).flex_shrink_0().text_color(rgb(colors.muted)))
+            .child(
+                row().flex_1().min_w_0().child(
+                    // The path alone: dashed underneath on hover, saying it can be copied.
+                    row()
+                        .id((SharedString::from(format!("turn-{tag}-path")), n))
+                        .min_w_0()
+                        .gap_1()
+                        .border_b_1()
+                        .border_dashed()
+                        .border_color(transparent_black())
+                        .hover(|s| s.border_color(rgb(colors.muted)))
+                        .font_family(crate::theme::mono())
+                        .text_size(px(crate::theme::mono_size()))
+                        .child(div().flex_shrink_0().text_color(rgb(colors.text)).child(name.to_string()))
+                        .child(div().min_w_0().truncate().text_color(rgb(colors.quiet)).child(dir.to_string()))
+                        .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Right-click to copy the path").build(w, cx))
+                        .on_mouse_down(MouseButton::Right, copy),
+                ),
+            )
+            .children(counts.map(|(a, d)| stat(colors, a, d)))
+            .when(stage == Some(git::TurnStage::Unclear), |s| s.child(pill("Partly staged", colors.amber, colors.hover)))
+            // The file itself, at the first of this turn's changes.
+            .child({
+                let (c, path) = (c.clone(), path.to_owned());
+                Button::new((SharedString::from(format!("turn-{tag}-open")), n))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ExternalLink)
+                    .tooltip("Open the file at this turn's first change")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        // Not the header's own click, which folds the file.
+                        cx.stop_propagation();
+                        s.open_turn_file(&c, &path, cx);
+                    }))
+            })
+            .on_click(toggle)
+    }
+
+    /// Open a turn's file in the editor, scrolled to where the turn's first
+    /// change starts and lit up for a moment; the editor's gutter marks show
+    /// what's changed in it.
+    fn open_turn_file(&mut self, c: &TurnChanges, path: &Path, cx: &mut Context<Self>) {
+        let k = (c.start.clone(), c.end.clone(), path.to_owned());
+        let cached = self.turn_texts.borrow().get(&k).cloned().flatten();
+        let (old, new) = cached.unwrap_or_else(|| (git::checkpoint_text(&c.root, &c.start, path), git::checkpoint_text(&c.root, &c.end, path)));
+        // The first run of changed lines, by their line numbers after the turn.
+        let lines = super::panes::diff_lines(&old, &new);
+        let first = lines.iter().position(|l| matches!(l.kind, super::panes::LineKind::Add | super::panes::LineKind::Del));
+        let range = first.map(|at| {
+            let run: Vec<_> = lines[at..].iter().take_while(|l| matches!(l.kind, super::panes::LineKind::Add | super::panes::LineKind::Del)).collect();
+            // Only removals: the line after them, where they were.
+            let after = lines[at + run.len()..].iter().find_map(|l| l.new);
+            let added: Vec<usize> = run.iter().filter_map(|l| l.new).collect();
+            match (added.first(), added.last()) {
+                (Some(a), Some(b)) => (*a, *b),
+                _ => {
+                    let line = after.unwrap_or(1);
+                    (line, line)
+                }
+            }
+        });
+        self.open_at(c.root.join(path), range, cx);
+    }
+
+    /// Everything a turn (or a run of turns) changed in one tab, as GitHub
+    /// reviews show it: every file stacked, each drawn as the Changes page
+    /// draws a diff, its header pinned while it's read, folded once staged.
     pub(super) fn turn_all_view(&self, root: &Path, start: &str, end: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let c = TurnChanges { root: root.to_owned(), start: start.to_owned(), end: end.to_owned(), reverted: false };
         let files = match self.turn_files(&c, cx) {
-            None => return label(colors, "Reading this turn's changes…").p_3().into_any_element(),
+            None => return label(colors, "Reading the changes…").p_3().into_any_element(),
             Some(Err(error)) => return empty(colors, Glyph::FileDiff, "No changes to show", error).into_any_element(),
-            Some(Ok(files)) if files.is_empty() => return empty(colors, Glyph::FileDiff, "No changes", "This turn didn't change any files.").into_any_element(),
+            Some(Ok(files)) if files.is_empty() => return empty(colors, Glyph::FileDiff, "No changes", "Nothing changed here.").into_any_element(),
             Some(Ok(files)) => files,
         };
         let k = key(&c);
@@ -354,85 +643,53 @@ impl Workspace {
         let mut blocks: Vec<AnyElement> = Vec::new();
         for (n, (path, counts)) in files.iter().enumerate() {
             let stage = stages.get(path).copied();
-            let staged = stage == Some(git::TurnStage::Staged);
-            // Ticked: this turn's change to the file is staged, as in the Changes page.
-            let checkbox = {
-                let (c, path) = (c.clone(), path.clone());
-                super::git_panel::tick(colors, ("turn-file-tick", n), staged, !busy)
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(if staged {
-                            "Unstage this turn's changes to this file"
-                        } else {
-                            "Stage only this turn's changes to this file"
-                        })
-                        .build(w, cx)
-                    })
-                    .when(!busy, |s| {
-                        s.on_click(cx.listener(move |s, _, _, cx| {
-                            // Not the header's own click, which folds the file.
-                            cx.stop_propagation();
-                            s.stage_turn(c.clone(), staged, vec![path.clone()], cx);
-                        }))
-                    })
-            };
-            let open = !folded(path);
+            let header = self.turn_file_header(colors, &c, n, path, *counts, stage, false, cx);
             let full = path.to_string_lossy().into_owned();
-            let (name, dir) = split_path(&full);
-            let toggle = {
-                let fold = (k.0.clone(), k.1.clone(), path.clone());
-                cx.listener(move |s, _, _, cx| {
-                    if !s.turn_folded.remove(&fold) {
-                        s.turn_folded.insert(fold.clone());
-                    }
-                    cx.notify();
-                })
-            };
-            let header = row()
-                .id(("turn-file", n))
-                .h(px(32.))
-                .px_3()
-                .gap_2()
-                .bg(rgb(colors.panel))
-                .border_b_1()
-                .when(n > 0, |s| s.border_t_1())
-                .border_color(rgb(colors.border))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(colors.hover)))
-                .child(checkbox)
-                .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)).flex_shrink_0().text_color(rgb(colors.muted)))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .font_family(crate::theme::mono())
-                        .text_size(px(crate::theme::mono_size()))
-                        .child(div().flex_shrink_0().text_color(rgb(colors.text)).child(name.to_string()))
-                        .child(div().min_w_0().truncate().text_color(rgb(colors.quiet)).child(dir.to_string())),
-                )
-                .children(counts.map(|(a, d)| stat(colors, a, d)))
-                .when(stage == Some(git::TurnStage::Unclear), |s| {
-                    s.child(pill("Partly staged", colors.amber, colors.hover))
-                })
-                .on_click(toggle);
-            let body = open.then(|| match counts {
+            let body = (!folded(path)).then(|| match counts {
                 None => label(colors, "Binary file: its change can't be shown as text.").px_3().py_2().into_any_element(),
                 Some(_) => match self.turn_texts(root, start, end, path, cx) {
                     None => label(colors, "Loading…").px_3().py_2().into_any_element(),
                     Some((old, new)) => {
-                        let decor = super::panes::Decor { symbol: None, link: None, tints: super::panes::tints(colors) };
+                        // Staged, its changed lines are drawn lighter, as Zed shows staged hunks.
+                        let faded = stages.get(path) == Some(&git::TurnStage::Staged);
+                        let decor = super::panes::Decor { symbol: None, link: None, tints: super::panes::tints(colors), faded };
                         let code = super::select::Shared::default();
-                        match super::panes::diff_body(colors, &full, &old, &new, px(0.), None, decor, &code, None, window) {
-                            Some((rows, _, _)) => div().py_1().overflow_hidden().child(rows).into_any_element(),
+                        // Each file scrolls sideways on its own, as a diff pane does.
+                        let side = SharedString::from(format!("turn-side-{}-{full}", c.end));
+                        let offset = self.sideways_offset(&side);
+                        match super::panes::diff_body(colors, &full, &old, &new, offset, None, decor, &code, None, window) {
+                            Some((rows, longest, gutter)) => self
+                                .scroll_sideways(side, longest, gutter, window, div().py_1().child(rows), cx)
+                                .h_auto()
+                                .into_any_element(),
                             None => label(colors, "No changes in this file.").px_3().py_2().into_any_element(),
                         }
                     }
                 },
             });
-            blocks.push(col().child(header).children(body).into_any_element());
+            let note = self.overlap_note(colors, &c, n, path, cx);
+            blocks.push(col().child(header).children(note).children(body).into_any_element());
         }
+        // The header of the file being read stays at the top, as on GitHub:
+        // the file whose block started above the view and still fills its top.
+        // Item bounds are laid out unscrolled: the view's top, in their terms,
+        // is its top less the scroll offset (negative once scrolled down).
+        let top = self.turn_scroll.bounds().top() - self.turn_scroll.offset().y;
+        let pinned = (0..files.len()).find(|&i| {
+            self.turn_scroll.bounds_for_item(i).is_some_and(|b| b.top() < top - px(1.) && b.bottom() > top + px(32.))
+        });
+        let sticky = pinned.map(|i| {
+            let (path, counts) = &files[i];
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .shadow_sm()
+                .child(self.turn_file_header(colors, &c, i, path, *counts, stages.get(path).copied(), true, cx))
+        });
         let fold_all = {
-            let (k, paths) = (k.clone(), files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
+            let (k, paths) = (k.clone(), paths.clone());
             cx.listener(move |s, _, _, cx| {
                 for path in &paths {
                     let fold = (k.0.clone(), k.1.clone(), path.clone());
@@ -450,13 +707,13 @@ impl Workspace {
             .child(pane_header(
                 colors,
                 Glyph::FileDiff,
-                &format!("{} file{} changed in this turn", files.len(), if files.len() == 1 { "" } else { "s" }),
+                &format!("{} file{} changed", files.len(), if files.len() == 1 { "" } else { "s" }),
                 row()
                     .gap_3()
                     .font_family(crate::theme::ui_font())
                     .child(stat(colors, adds, dels))
                     .child({
-                        // Every file: ticked when all of the turn is staged.
+                        // Every file: ticked when all of it is staged.
                         let all = !paths.is_empty() && paths.iter().all(|p| stages.get(p) == Some(&git::TurnStage::Staged));
                         let c = c.clone();
                         row()
@@ -475,7 +732,23 @@ impl Workspace {
                             .on_click(fold_all),
                     ),
             ))
-            .child(div().id("turn-all").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.turn_scroll).children(blocks))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("turn-all")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.turn_scroll)
+                            // The pinned header follows the scroll.
+                            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                            .children(blocks),
+                    )
+                    .children(sticky),
+            )
             .into_any_element()
     }
 }

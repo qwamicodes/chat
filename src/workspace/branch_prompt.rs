@@ -5,9 +5,49 @@
 use super::ui::*;
 use super::*;
 use crate::{git, icons::Glyph};
+use gpui_component::{
+    IconName, Sizable,
+    button::{Button, ButtonVariants},
+};
 
 /// What starts a message that runs on a new branch.
 pub(super) const MARK: char = '%';
+
+/// Where the `%` marking a message for a new branch is, if it has one: at
+/// the very start, or anywhere as a word of its own. `50%` or `100%` don't
+/// count.
+pub(super) fn mark_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let lead = text.len() - text.trim_start().len();
+    if text[lead..].starts_with(MARK) {
+        return Some(lead..lead + MARK.len_utf8());
+    }
+    let mut at = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        if word.trim_end() == "%" {
+            return Some(at..at + 1);
+        }
+        at += word.len();
+    }
+    None
+}
+
+/// A message that runs on a new branch, without its `%`, a command used in
+/// it leading as the agent needs: `fix the login % /review` comes back as
+/// `/review fix the login`. `None` for a message with no `%` marking it.
+pub(super) fn unmark(text: &str, commands: &[String]) -> Option<String> {
+    let range = mark_range(text)?;
+    let rest = format!("{} {}", text[..range.start].trim_end(), text[range.end..].trim_start());
+    Some(super::commands::lead_with_command(rest.trim(), commands))
+}
+
+/// What a branch is named from: the message without a leading command,
+/// which says how to work, not what about.
+fn about(message: &str) -> &str {
+    match message.trim_start().strip_prefix('/') {
+        Some(rest) => rest.split_once(char::is_whitespace).map_or("", |(_, words)| words.trim_start()),
+        None => message,
+    }
+}
 
 /// The kinds of change branch names start with.
 const TYPES: [&str; 11] = ["feat", "fix", "docs", "refactor", "perf", "test", "build", "ci", "chore", "style", "revert"];
@@ -86,15 +126,57 @@ fn tidy(reply: &str) -> Option<String> {
 /// issue says no more about the name than its start.
 const NAMING_CHARS: usize = 4_000;
 
-fn naming_prompt(message: &str) -> String {
+/// How long typing pauses before the agent is asked to name the branch.
+const NAMING_PAUSE: Duration = Duration::from_millis(1200);
+
+/// What the agent is asked while a `%` message is typed: a few names to pick from.
+fn suggestions_prompt(message: &str) -> String {
     let message: String = message.chars().take(NAMING_CHARS).collect();
     format!(
-        "Name a git branch for the task below. Reply with the name only: one of {} for the kind of change, \
-then a hyphen and two to five lowercase words saying what the task is about, all joined by hyphens. \
-No slashes, no user name, at most 50 characters. For example feat-user-authentication or fix-pin-sheet-failure. \
-Don't run tools or read files.\n\n<task>\n{message}\n</task>",
+        "Suggest three git branch names for the task below, the best first, one per line and nothing else. Each is \
+one of {} for the kind of change, then a hyphen and two to five lowercase words summing up what the whole task is \
+about, all joined by hyphens. No slashes, no user name, at most 50 characters. For example feat-user-authentication \
+or fix-pin-sheet-failure. Don't run tools or read files.\n\n<task>\n{message}\n</task>",
         TYPES.join(", ")
     )
+}
+
+/// The names in an agent's reply, tidied, each once.
+fn suggestions(reply: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in reply.lines() {
+        // Lists come numbered or bulleted sometimes.
+        let line = line.trim().trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '*' | ' '));
+        if let Some(name) = tidy(line)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// Where the agent's names for the `%` message being typed stand.
+pub(super) enum Naming {
+    /// Waiting for typing to pause.
+    Waiting(#[allow(dead_code)] Task<()>),
+    Asking(#[allow(dead_code)] Task<()>),
+    Ready(Vec<String>),
+    Failed,
+}
+
+/// A branch made for a `%` message sent before the agent had named it: its
+/// quick name, and the agent's names to rename it to once they're in.
+pub(super) struct Rename {
+    thread: usize,
+    dir: PathBuf,
+    /// What the branch is called now; empty until it's made.
+    branch: String,
+    message: String,
+    /// The agent's names; `None` while it's still at it.
+    names: Option<Vec<String>>,
+    _asking: Option<Task<()>>,
 }
 
 /// A `%` message waiting on its branch.
@@ -109,8 +191,78 @@ pub(super) struct Pending {
 }
 
 impl Workspace {
-    /// Make the branch for a `%` message, then send it. `text` and the rest
-    /// come without the `%`; `draft` is the composer's content as typed.
+    /// Name the branch of a `%` message as it's typed: once typing pauses,
+    /// the agent reads all of it and suggests a few names.
+    pub(super) fn observe_branch_draft(&mut self, cx: &mut Context<Self>) {
+        cx.subscribe(&self.composer, |s, _, event: &gpui_component::input::InputEvent, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                s.branch_draft_changed(cx);
+            }
+        })
+        .detach();
+    }
+
+    /// The `%` message being typed, by what it's about; `None` without a `%`.
+    fn branch_message(&self, cx: &App) -> Option<String> {
+        let composer = self.composer.read(cx);
+        unmark(composer.value(), &composer.commands).map(|m| about(&m).trim().to_string()).filter(|m| !m.is_empty())
+    }
+
+    fn branch_draft_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.branch_message(cx) else {
+            self.branch_naming = None;
+            return;
+        };
+        if self.branch_naming.as_ref().is_some_and(|(m, _)| *m == message) {
+            return;
+        }
+        // Each change starts the wait again; a name asked for earlier is dropped.
+        let wait = cx.spawn({
+            let message = message.clone();
+            async move |this, cx| {
+                cx.background_executor().timer(NAMING_PAUSE).await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.branch_naming.as_ref().is_some_and(|(m, _)| *m == message) {
+                        let ask = s.ask_branch_names(message.clone(), cx);
+                        s.branch_naming = Some((message, ask.map_or(Naming::Failed, Naming::Asking)));
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self.branch_naming = Some((message, Naming::Waiting(wait)));
+        cx.notify();
+    }
+
+    /// Ask the agent for names for `message`. They go to the message being
+    /// typed, or to the branch already made for it, whichever is waiting.
+    fn ask_branch_names(&mut self, message: String, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let spec = self.settings.agents.get(self.settings.agent).cloned()?;
+        let dir = self.current_thread().and_then(|t| self.thread_checkout(self.project, t)).unwrap_or_else(Settings::scratch);
+        Some(cx.spawn(async move |this, cx| {
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, suggestions_prompt(&message)));
+            let wait = cx.background_executor().timer(NAMING_WAIT);
+            let names = match futures::future::select(reply, wait).await {
+                futures::future::Either::Left((Ok(reply), _)) => suggestions(&reply),
+                _ => Vec::new(),
+            };
+            let _ = this.update(cx, |s, cx| {
+                if s.branch_naming.as_ref().is_some_and(|(m, _)| *m == message) {
+                    let state = if names.is_empty() { Naming::Failed } else { Naming::Ready(names.clone()) };
+                    s.branch_naming = Some((message.clone(), state));
+                }
+                if let Some(rename) = s.branch_rename.as_mut().filter(|r| r.message == message) {
+                    rename.names = Some(names);
+                    rename._asking = None;
+                }
+                cx.notify();
+            });
+        }))
+    }
+
+    /// A `%` message sent: make its branch now and send it, so the agent
+    /// starts at once, already on it. The agent's name is used if it's in;
+    /// otherwise a quick one, with the agent's offered as renames when ready.
     pub(super) fn send_on_new_branch(&mut self, draft: super::composer::Draft, title: String, shown: String, text: String, cx: &mut Context<Self>) {
         let Some(t) = self.current_thread() else { return };
         let id = t.id;
@@ -119,27 +271,29 @@ impl Workspace {
             return;
         }
         let Some(dir) = self.thread_checkout(self.project, t) else {
-            self.show_notice(super::toast::ToastKind::Info, "No Git folder", Some("Messages starting with % run on a new branch, which needs a project in Git.".into()), None, cx);
+            self.show_notice(super::toast::ToastKind::Info, "No Git folder", Some("Messages marked with % run on a new branch, which needs a project in Git.".into()), None, cx);
             return;
         };
-        let spec = self.settings.agents.get(self.settings.agent).cloned();
-        let fallback = guess(&text);
-        let message = text.clone();
+        let message = about(&text).trim().to_string();
+        let naming = self.branch_naming.take().filter(|(m, _)| *m == message).map(|(_, n)| n);
+        let name = match &naming {
+            Some(Naming::Ready(names)) if !names.is_empty() => {
+                self.branch_rename = None;
+                names[0].clone()
+            }
+            _ => {
+                // Not named yet: a quick name now, the agent's to rename to later.
+                let asking = match naming {
+                    Some(Naming::Asking(task)) => Some(task),
+                    _ => self.ask_branch_names(message.clone(), cx),
+                };
+                let names = asking.is_none().then(Vec::new);
+                self.branch_rename = Some(Rename { thread: id, dir: dir.clone(), branch: String::new(), message: message.clone(), names, _asking: asking });
+                guess(&message)
+            }
+        };
         let task = cx.spawn(async move |this, cx| {
-            // The agent names it, unless it fails or takes too long.
-            let named = match spec {
-                Some(spec) => {
-                    let ask = cx.background_executor().spawn(crate::agent::ask_once(spec, dir.clone(), naming_prompt(&message)));
-                    let wait = cx.background_executor().timer(NAMING_WAIT);
-                    match futures::future::select(ask, wait).await {
-                        futures::future::Either::Left((Ok(reply), _)) => tidy(&reply),
-                        _ => None,
-                    }
-                }
-                None => None,
-            };
-            let wanted = named.unwrap_or(fallback);
-            let made = cx.background_executor().spawn(async move { git::new_branch(&dir, &wanted) }).await;
+            let made = cx.background_executor().spawn(async move { git::new_branch(&dir, &name) }).await;
             let _ = this.update(cx, |s, cx| s.branch_made(id, made, cx));
         });
         self.branch_pending = Some(Pending { thread: id, draft, title, shown, text, _task: task });
@@ -155,10 +309,14 @@ impl Workspace {
         self.refresh_git(cx);
         match made {
             Ok(name) => {
+                if let Some(rename) = self.branch_rename.as_mut().filter(|r| r.thread == thread) {
+                    rename.branch = name.clone();
+                }
                 self.show_notice(super::toast::ToastKind::Success, format!("On new branch {name}"), Some("Your message was sent on it.".into()), None, cx);
                 self.send_prompt(thread, pending.title, pending.shown, pending.text, cx);
             }
             Err(error) => {
+                self.branch_rename = None;
                 self.refill_composer = Some(pending.draft);
                 self.show_toast("Couldn't make the branch", Some(error.into()), None, cx);
             }
@@ -166,32 +324,88 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Above the composer: the branch a `%` message will run on, or the one
-    /// being made for the message just sent.
+    /// Rename the branch made for a `%` message to one of the agent's names.
+    fn rename_new_branch(&mut self, to: String, cx: &mut Context<Self>) {
+        let Some(rename) = self.branch_rename.take() else { return };
+        let (dir, from) = (rename.dir.clone(), rename.branch.clone());
+        cx.spawn(async move |this, cx| {
+            let (job_to, job_from) = (to.clone(), from.clone());
+            let done = cx.background_executor().spawn(async move { git::rename_branch(&dir, &job_from, &job_to) }).await;
+            let _ = this.update(cx, |s, cx| {
+                match done {
+                    Ok(()) => s.show_notice(super::toast::ToastKind::Success, format!("Renamed to {to}"), Some(format!("The branch was {from}.").into()), None, cx),
+                    Err(error) => s.show_toast("Couldn't rename the branch", Some(error.into()), None, cx),
+                }
+                s.git_revision += 1;
+                s.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Above the composer: the branch a `%` message will run on; the one
+    /// being made for the message just sent; or, once the agent has named
+    /// it, its names to rename that branch to.
     pub(super) fn branch_prompt_chip(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let current = self.current_thread().map(|t| t.id);
-        let (name, note, working) = match &self.branch_pending {
-            Some(p) if Some(p.thread) == current => (guess(&p.text), "Naming the branch and switching to it…", true),
-            _ => {
-                let typed = self.composer.read(cx).value();
-                let message = typed.trim_start().strip_prefix(MARK)?;
-                (guess(message), "New branch · named from your message when sent", false)
-            }
-        };
-        Some(
-            row()
-                .h(px(26.))
+        let chip = |content: Div| {
+            content
+                .min_h(px(26.))
                 .mx(px(10.))
                 .mt(px(8.))
                 .px_2()
+                .py(px(3.))
                 .gap_2()
+                .flex_wrap()
                 .rounded(px(5.))
                 .bg(rgb(colors.blue_tint))
                 .text_size(px(crate::theme::scaled_ui(12.)))
-                .child(if working { spinner(colors).into_any_element() } else { icon(Glyph::Branch).size(px(12.)).text_color(rgb(colors.blue)).into_any_element() })
-                .child(div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(name))
-                .child(div().min_w_0().truncate().text_color(rgb(colors.muted)).child(note)),
-        )
+        };
+        let mark = |working: bool| if working { spinner(colors).into_any_element() } else { icon(Glyph::Branch).size(px(12.)).text_color(rgb(colors.blue)).into_any_element() };
+        let mono = |text: String| div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(text);
+        if let Some(p) = self.branch_pending.as_ref().filter(|p| Some(p.thread) == current) {
+            let _ = p;
+            return Some(chip(row()).child(mark(true)).child(label(colors, "Making the branch and switching to it…")));
+        }
+        // A message being typed with `%`.
+        if let Some(message) = self.branch_message(cx) {
+            let (name, note, working) = match &self.branch_naming {
+                Some((m, Naming::Ready(names))) if *m == message => (names.first().cloned().unwrap_or_else(|| guess(&message)), "Named from your message", false),
+                Some((m, Naming::Asking(_))) if *m == message => (guess(&message), "The agent is naming it… send any time, it can be renamed", true),
+                _ => (guess(&message), "The agent names it once you pause typing", false),
+            };
+            return Some(chip(row()).child(mark(working)).child(mono(name)).child(div().min_w_0().truncate().text_color(rgb(colors.muted)).child(note)));
+        }
+        // A branch made before the agent named it: its names, to rename to.
+        let rename = self.branch_rename.as_ref().filter(|r| Some(r.thread) == current && !r.branch.is_empty())?;
+        let dismiss = Button::new("rename-dismiss").xsmall().ghost().icon(IconName::Close).tooltip("Keep this name").on_click(cx.listener(|s, _, _, cx| {
+            s.branch_rename = None;
+            cx.notify();
+        }));
+        let row = chip(row()).child(mark(rename.names.is_none())).child(label(colors, "On")).child(mono(rename.branch.clone()));
+        Some(match &rename.names {
+            None => row.child(label(colors, "· the agent is suggesting a better name…")).child(div().flex_1()).child(dismiss),
+            Some(names) => {
+                let others: Vec<String> = names.iter().filter(|n| **n != rename.branch).cloned().collect();
+                if others.is_empty() {
+                    return None;
+                }
+                let mut row = row.child(label(colors, "· rename to"));
+                for (i, name) in others.into_iter().enumerate() {
+                    let pick = name.clone();
+                    row = row.child(
+                        Button::new(("rename-to", i))
+                            .xsmall()
+                            .label(name)
+                            .tooltip("Rename the branch; your files and the agent's work stay as they are")
+                            .on_click(cx.listener(move |s, _, _, cx| s.rename_new_branch(pick.clone(), cx))),
+                    );
+                }
+                row.child(div().flex_1()).child(dismiss)
+            }
+        })
     }
 }
 
@@ -206,6 +420,26 @@ mod tests {
         assert_eq!(guess("update the README for setup"), "docs-readme-setup");
         // A pasted issue is named from its first line.
         assert_eq!(guess("Login button does nothing\n\nSteps: open the app, tap login, wait forever, then crash"), "feat-login-button-does-nothing");
+    }
+
+    #[test]
+    fn the_mark_can_stand_anywhere() {
+        let known = vec!["review".to_string()];
+        assert_eq!(super::unmark("% fix it", &known).as_deref(), Some("fix it"));
+        assert_eq!(super::unmark("%fix it", &known).as_deref(), Some("fix it"));
+        assert_eq!(super::unmark("/review % the login", &known).as_deref(), Some("/review the login"));
+        // Anywhere, as a word of its own; a command still leads.
+        assert_eq!(super::unmark("fix the login %", &known).as_deref(), Some("fix the login"));
+        assert_eq!(super::unmark("fix the login % /review", &known).as_deref(), Some("/review fix the login"));
+        assert_eq!(super::unmark("50% done", &known), None);
+        assert_eq!(super::unmark("got to 100%", &known), None);
+        assert_eq!(super::about("/review the login screen"), "the login screen");
+    }
+
+    #[test]
+    fn reads_suggestions() {
+        let reply = "1. feat-user-authentication\n2. feat/email-login\n- `feat-user-authentication`\n3. fix-login\n4. chore-extra";
+        assert_eq!(super::suggestions(reply), ["feat-user-authentication", "feat-email-login", "fix-login"]);
     }
 
     #[test]

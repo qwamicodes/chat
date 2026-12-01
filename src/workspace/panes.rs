@@ -353,9 +353,12 @@ pub(super) fn diff_body(
         });
         let text = SharedString::from(line.text);
         let pick = select.as_ref().map(|(this, source, _)| Pick { this: (*this).clone(), source: (*source).clone(), line: text.clone(), row: n, linked, text: code_text.clone(), tint: text_tint(colors) });
+        // Faded, only the change's own tint and bar lighten.
+        let changed = matches!(line.kind, LineKind::Add | LineKind::Del) && !selected;
+        let tint = |hue: u32, lighten: bool| if lighten && decor.faded { Hsla::from(rgb(hue)).opacity(0.35) } else { rgb(hue).into() };
         let cells = code_row(colors, select.as_ref(), n)
-            .when_some(bg, |s, bg| s.bg(rgb(bg)))
-            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bars[n], |s, hue| s.bg(rgb(hue))))
+            .when_some(bg, |s, bg| s.bg(tint(bg, changed)))
+            .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bars[n], |s, hue| s.bg(tint(hue, true))))
             // Removed lines have no place in the new file, so no number.
             .child(number(colors, if line.kind == LineKind::Del { None } else { line.new }, width).pr_3())
             .child(code_cell(offset, StyledText::new(text.clone()).with_highlights(marks), guides.at(levels[n]), pick, note));
@@ -411,6 +414,8 @@ pub(super) struct Decor<'a> {
     pub symbol: Option<&'a symbols::SymbolMark>,
     pub link: Option<&'a super::lsp::Link>,
     pub tints: symbols::Tints,
+    /// Changed lines drawn lighter, as Zed shows staged hunks; the text stays.
+    pub faded: bool,
 }
 impl Decor<'_> {
     fn row(&self, source: &LineSource, row: usize) -> symbols::RowMarks<'_> {
@@ -820,7 +825,7 @@ impl Workspace {
         let name = source.path().to_string_lossy().into_owned();
         let this = cx.weak_entity();
         let select = Some((&this, &source, self.selected_rows(&source)));
-        let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors) };
+        let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors), faded: false };
         let cursor = self.cursor_line.get(&source).map(|&row| Cursor {
             row,
             blame: self.show_blame.then(|| self.diff_blame_for(&source, old, new, cx)).flatten(),

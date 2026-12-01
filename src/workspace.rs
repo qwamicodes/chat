@@ -391,6 +391,9 @@ pub struct Workspace {
     git_running: Option<GitRunning>,
     /// The stash a first click on Drop armed; a second click drops it.
     stash_drop_armed: Option<usize>,
+    /// A thread marked unread while on show, by id: it stays unread when the
+    /// window comes back to the front, until it's picked again.
+    kept_unread: Option<usize>,
     /// The thread, by id, a first click on its delete button armed; a second
     /// click deletes it.
     thread_delete_armed: Option<usize>,
@@ -410,12 +413,20 @@ pub struct Workspace {
     turn_stage: Rc<RefCell<HashMap<(String, String), (String, Option<HashMap<PathBuf, crate::git::TurnStage>>)>>>,
     /// Helper agents' explanations of plans and their steps.
     plan_explains: HashMap<plan_view::ExplainKey, plan_view::Explained>,
+    /// The agent's names for the `%` message being typed, by what it's about.
+    branch_naming: Option<(String, branch_prompt::Naming)>,
+    /// A branch made for a `%` message before the agent named it, with the
+    /// agent's names to rename it to.
+    branch_rename: Option<branch_prompt::Rename>,
     /// A `%` message waiting for its branch to be named and made.
     branch_pending: Option<branch_prompt::Pending>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
     turn_revert_armed: Option<(String, String)>,
+    /// Files in turns' changes tabs that overlapped another turn when staged:
+    /// start, end, path.
+    turn_overlaps: HashMap<(String, String, PathBuf), turns::Overlap>,
     /// Files folded away in turns' changes tabs: start, end, path.
     turn_folded: HashSet<(String, String, PathBuf)>,
     /// A file picked in a turn's card, for its changes tab to scroll to.
@@ -691,6 +702,7 @@ impl Workspace {
             git_running: None,
             stash_drop_armed: None,
             thread_delete_armed: None,
+            kept_unread: None,
             branch_delete_armed: None,
             worktree_remove_armed: None,
             turn_files: Rc::default(),
@@ -699,8 +711,11 @@ impl Workspace {
             turn_stage: Rc::default(),
             turn_revert_armed: None,
             branch_pending: None,
+            branch_naming: None,
+            branch_rename: None,
             plan_explains: HashMap::new(),
             refill_composer: None,
+            turn_overlaps: HashMap::new(),
             turn_folded: HashSet::new(),
             turn_reveal: RefCell::default(),
             turn_scroll: ScrollHandle::new(),
@@ -812,8 +827,10 @@ impl Workspace {
             if !s.window_active && s.settings.save_mode == SaveMode::FocusChange {
                 s.save_all_edits(cx);
             }
-            // Coming back to the window is seeing the thread on show.
-            if s.window_active && let Some(t) = s.current_thread_mut() {
+            // Coming back to the window is seeing the thread on show, unless
+            // it was marked unread to come back to.
+            let kept = s.kept_unread;
+            if s.window_active && let Some(t) = s.current_thread_mut().filter(|t| Some(t.id) != kept) {
                 crate::notify::withdraw(t.id);
                 if t.unread {
                     t.unread = false;
@@ -824,6 +841,7 @@ impl Workspace {
         })
         .detach();
         workspace.observe_command_draft(cx);
+        workspace.observe_branch_draft(cx);
         workspace.observe_mention_draft(cx);
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
         workspace
@@ -979,6 +997,8 @@ impl Workspace {
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         self.thread_delete_armed = None;
+        // Picking a thread reads it, even one marked unread.
+        self.kept_unread = None;
         let id = self.current_project().threads.get(index).map(|t| t.id);
         if id != self.draft_owner {
             self.stash_draft(cx);
@@ -1107,6 +1127,16 @@ impl Workspace {
             })
             .detach();
         }
+    }
+    /// Mark a thread unread to come back to: its dot shows until it's opened.
+    fn mark_unread(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+        t.unread = true;
+        if self.current_thread().is_some_and(|t| t.id == id) {
+            self.kept_unread = Some(id);
+        }
+        self.save_soon(cx);
+        cx.notify();
     }
     /// Delete a thread of the current project for good: its agent is
     /// stopped and its transcript leaves the store on the next save. Usage
@@ -1934,8 +1964,18 @@ impl Workspace {
         let title = chat::replace_file_mentions(&draft, chat::Mentions::Names);
         let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
         let text = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        // A command used mid-message goes to the front, where agents run it.
+        let known: Vec<String> = std::iter::once(crate::canvas::COMMAND.to_string())
+            .chain(self.current_thread().into_iter().flat_map(|t| t.commands.iter().map(|(n, _)| n.clone())))
+            .collect();
+        let (title, shown, text) = (
+            commands::lead_with_command(&title, &known),
+            commands::lead_with_command(&shown, &known),
+            commands::lead_with_command(&text, &known),
+        );
         // `%` first: the message runs on a new branch, made before it's sent.
-        let unmark = |s: &str| s.trim_start().strip_prefix(branch_prompt::MARK).map(|r| r.trim_start().to_string());
+        // It may follow a leading command: `/review % …`.
+        let unmark = |s: &str| branch_prompt::unmark(s, &known);
         if let (Some(title), Some(shown), Some(text)) = (unmark(&title), unmark(&shown), unmark(&text))
             && !text.is_empty()
         {

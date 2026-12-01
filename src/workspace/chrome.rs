@@ -784,9 +784,23 @@ impl Workspace {
                         s.child(icon(Glyph::Worktree).size(px(12.)).flex_shrink_0().text_color(rgb(colors.quiet)))
                     })
                     .child(
-                        div()
+                        row()
                             .flex_shrink_0()
                             .when(!armed, |s| s.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            // Marked unread, its dot stays until it's opened again.
+                            .when(!armed && !t.unread, |s| {
+                                s.child(
+                                    Button::new(("thread-unread", id))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::EyeOff)
+                                        .tooltip("Mark as unread, to come back to")
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            cx.stop_propagation();
+                                            s.mark_unread(id, cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new(("thread-delete", id))
                                     .ghost()

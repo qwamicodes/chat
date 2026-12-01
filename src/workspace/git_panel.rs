@@ -129,6 +129,21 @@ pub(super) fn tick(colors: Palette, id: impl Into<ElementId>, on: bool, enabled:
         .map(|s| if enabled { s.cursor_pointer() } else { s.opacity(0.5) })
 }
 
+/// A checkbox for a file staged in part: a dash, as Zed and GitHub show it,
+/// so a file listed under both Staged and Unstaged doesn't look all in.
+pub(super) fn partial_tick(colors: Palette, id: impl Into<ElementId>, enabled: bool) -> Stateful<Div> {
+    row()
+        .id(id)
+        .size(px(14.))
+        .flex_shrink_0()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(Hsla::from(rgb(colors.blue)).opacity(0.55))
+        .text_color(rgb(colors.primary_text))
+        .child(icon(IconName::Minus).size(px(11.)))
+        .map(|s| if enabled { s.cursor_pointer() } else { s.opacity(0.5) })
+}
+
 /// A file's status letter in its change's colour.
 fn status_color(colors: Palette, status: u8) -> u32 {
     match status {
@@ -1305,7 +1320,16 @@ impl Workspace {
                 let (name, dir) = split_path(&relative);
                 let active = open.as_ref() == Some(&(path.clone(), staged));
                 let operation = toggle_operation(&[*entry], staged);
-                let tip = if staged { "Unstage" } else { "Stage" };
+                // Staged in part: the box says so wherever the file is listed.
+                let partial = entry.staged() && entry.unstaged() && !entry.conflict();
+                let tip = match (partial, staged) {
+                    (true, true) => "Partly staged: unstage the staged part",
+                    (true, false) => "Partly staged: stage the rest",
+                    (false, true) => "Unstage",
+                    (false, false) => "Stage",
+                };
+                let id = SharedString::from(format!("tick-{n}-{i}"));
+                let checkbox = if partial { partial_tick(colors, id, can_toggle) } else { tick(colors, id, staged, can_toggle) };
                 list = list.child(
                     row()
                         .id(SharedString::from(format!("git-{n}-{i}")))
@@ -1317,7 +1341,7 @@ impl Workspace {
                         .cursor_pointer()
                         .when(active, |s| s.bg(rgb(colors.selected)))
                         .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                        .child(tick(colors, SharedString::from(format!("tick-{n}-{i}")), staged, can_toggle).when(can_toggle, |s| {
+                        .child(checkbox.when(can_toggle, |s| {
                             s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     // The row behind opens the diff; the box only stages.

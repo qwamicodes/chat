@@ -2,9 +2,64 @@
 use super::{ui::*, *};
 use gpui_component::input::{Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp};
 
-fn command_prefix(text: &str, cursor: usize) -> Option<&str> {
-    let prefix = text.get(..cursor)?.strip_prefix('/')?;
-    (!prefix.chars().any(char::is_whitespace)).then_some(prefix)
+/// The word being typed at `cursor`, when it starts with `/`: where it
+/// starts, and what follows the `/`. A command can be typed anywhere a word
+/// starts, not only at the start of the message.
+fn command_prefix(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let start = before.rfind(char::is_whitespace).map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    let prefix = before[start..].strip_prefix('/')?;
+    Some((start, prefix))
+}
+
+/// Where each known command in `text` is, `/` included: a word that's a
+/// command the agent or the app knows, wherever it stands.
+pub(super) fn command_ranges(text: &str, known: &[String]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for word in text.split_inclusive(char::is_whitespace) {
+        let bare = word.trim_end();
+        if let Some(name) = bare.strip_prefix('/')
+            && known.iter().any(|k| k == name)
+        {
+            out.push(at..at + bare.len());
+        }
+        at += word.len();
+    }
+    out
+}
+
+/// A message with a command used mid-way: the command moved to the front,
+/// where agents run it, with what was around it as its words. A message
+/// already leading with one, or with none, comes back as it was.
+pub(super) fn lead_with_command(text: &str, known: &[String]) -> String {
+    let Some(range) = command_ranges(text, known).into_iter().next() else { return text.to_string() };
+    if text[..range.start].trim().is_empty() {
+        return text.to_string();
+    }
+    let rest = format!("{} {}", text[..range.start].trim_end(), text[range.end..].trim_start());
+    format!("{} {}", &text[range], rest.trim())
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::{command_prefix, command_ranges, lead_with_command};
+
+    #[test]
+    fn a_command_can_start_any_word() {
+        assert_eq!(command_prefix("/rev", 4), Some((0, "rev")));
+        assert_eq!(command_prefix("please /rev", 11), Some((7, "rev")));
+        assert_eq!(command_prefix("please rev", 10), None);
+    }
+
+    #[test]
+    fn a_command_mid_message_moves_to_the_front() {
+        let known = vec!["review".to_string()];
+        assert_eq!(lead_with_command("check the login flow /review carefully", &known), "/review check the login flow carefully");
+        assert_eq!(lead_with_command("/review the login", &known), "/review the login");
+        assert_eq!(lead_with_command("see /other thing", &known), "see /other thing");
+        assert_eq!(command_ranges("a /review b", &known), vec![2..9]);
+    }
 }
 
 impl Workspace {
@@ -29,7 +84,7 @@ impl Workspace {
         {
             return vec![];
         }
-        let Some(prefix) = command_prefix(input.value(), input.cursor()) else {
+        let Some((_, prefix)) = command_prefix(input.value(), input.cursor()) else {
             return vec![];
         };
         let prefix = prefix.to_lowercase();
@@ -46,14 +101,16 @@ impl Workspace {
     fn fill_command(&self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |input, cx| {
             let draft = input.value().to_string();
-            let end = draft.find(char::is_whitespace).unwrap_or(draft.len());
+            // The word being typed, wherever it is in the message.
+            let start = command_prefix(&draft, input.cursor()).map_or(0, |(start, _)| start);
+            let end = draft[start..].find(char::is_whitespace).map_or(draft.len(), |i| start + i);
             // Include the separator in the edit so the cursor lands where arguments begin.
             let separator = draft[end..].chars().next();
             let (end, separator) = match separator {
                 Some(c) => (end + c.len_utf8(), c),
                 None => (end, ' '),
             };
-            input.replace(0..end, super::composer::Draft::plain(&format!("/{name}{separator}")), cx);
+            input.replace(start..end, super::composer::Draft::plain(&format!("/{name}{separator}")), cx);
             input.focus(window, cx);
         });
     }
@@ -200,10 +257,11 @@ mod tests {
     use super::command_prefix;
 
     #[test]
-    fn command_prefix_checks_the_start_and_cursor() {
-        assert_eq!(command_prefix("/", 1), Some(""));
-        assert_eq!(command_prefix("/compact argument", 3), Some("co"));
-        assert_eq!(command_prefix("hello /co", 9), None);
+    fn command_prefix_checks_the_word_at_the_cursor() {
+        assert_eq!(command_prefix("/", 1), Some((0, "")));
+        assert_eq!(command_prefix("/compact argument", 3), Some((0, "co")));
+        // A command can start any word, not only the message.
+        assert_eq!(command_prefix("hello /co", 9), Some((6, "co")));
         assert_eq!(command_prefix("/compact argument", 17), None);
     }
 }

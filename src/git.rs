@@ -1066,47 +1066,94 @@ pub fn turn_stages(root: &Path, start: &str, end: &str, files: &[PathBuf]) -> Ve
         .collect()
 }
 
-/// Stage only what a turn changed: its start-to-end patch, applied to the
-/// index with a three-way merge, so earlier or later turns' changes to the
-/// same files stay unstaged. `unstage` takes it back out. If Git can't keep
-/// the turns apart, the index is put back as it was and the reason returned.
-pub fn stage_turn(root: &Path, start: &str, end: &str, unstage: bool, files: &[PathBuf]) -> Result<(), String> {
-    let patch = turn_patch(root, start, end, files)?;
-    if patch.is_empty() {
-        return Ok(());
-    }
-    let index = run(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-    let index = path(index.trim_ascii_end());
-    let backup = std::fs::read(&index).ok();
-    let mut cmd = command(root);
+/// What staging (or unstaging) a turn did: the files it moved, and those
+/// whose change overlaps another turn's in the same or neighbouring lines,
+/// left as they were.
+#[derive(Debug, Default)]
+pub struct StageOutcome {
+    pub done: Vec<PathBuf>,
+    pub overlapping: Vec<PathBuf>,
+}
+
+/// Apply `patch` to an index, the real one or `index` (a scratch copy), with
+/// a three-way merge. True when it went in cleanly; a conflict counts as not,
+/// and may leave that index half-merged for the caller to put back.
+fn apply_to_index(root: &Path, patch: &[u8], reverse: bool, index: Option<&Path>) -> bool {
+    use std::io::Write;
+    let with_index = |mut cmd: Command| {
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
+        cmd
+    };
+    let mut cmd = with_index(command(root));
     cmd.args(["apply", "--cached", "--3way", "--whitespace=nowarn"]);
-    if unstage {
+    if reverse {
         cmd.arg("-R");
     }
-    let applied = (|| {
-        use std::io::Write;
-        let mut child = cmd
-            .arg("-")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        child.stdin.take().ok_or("no stdin")?.write_all(&patch).map_err(|e| e.to_string())?;
-        checked(child.wait_with_output())
-    })();
-    // A three-way apply that conflicts leaves the index half-merged: undo it.
-    let conflicted = run(root, &["diff", "--cached", "--name-only", "--diff-filter=U"]).is_ok_and(|o| !o.is_empty());
-    if applied.is_err() || conflicted {
-        if let Some(backup) = backup {
-            let _ = std::fs::write(&index, backup);
+    let applied = cmd
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(patch).is_ok());
+            Some(wrote && child.wait().ok()?.success())
+        })
+        .unwrap_or(false);
+    let mut check = with_index(command(root));
+    let conflicted = checked(check.args(["diff", "--cached", "--name-only", "--diff-filter=U"]).output()).is_ok_and(|o| !o.is_empty());
+    applied && !conflicted
+}
+
+/// Stage only what a turn changed: its start-to-end patch, file by file,
+/// each applied to the index with a three-way merge, so earlier or later
+/// turns' changes to the same files stay unstaged. `unstage` takes it back
+/// out. A file Git can't keep apart from another turn's change is put back
+/// as it was and reported, and the rest still go in. `files` limits it to
+/// those; none means all the turn changed.
+pub fn stage_turn(root: &Path, start: &str, end: &str, unstage: bool, files: &[PathBuf]) -> Result<StageOutcome, String> {
+    let files: Vec<PathBuf> = if files.is_empty() { turn_files(root, start, end)?.into_iter().map(|(f, _)| f).collect() } else { files.to_vec() };
+    let index = run(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let index = path(index.trim_ascii_end());
+    let mut outcome = StageOutcome::default();
+    for file in files {
+        let patch = turn_patch(root, start, end, std::slice::from_ref(&file))?;
+        if patch.is_empty() {
+            continue;
         }
-        return Err(match applied {
-            Err(e) => e,
-            Ok(_) => "This turn's changes overlap another turn's in the same lines, so Git can't stage them apart.".into(),
-        });
+        let backup = std::fs::read(&index).ok();
+        if apply_to_index(root, &patch, unstage, None) {
+            outcome.done.push(file);
+        } else {
+            if let Some(backup) = backup {
+                std::fs::write(&index, backup).map_err(|e| format!("Couldn't put the staging area back: {e}"))?;
+            }
+            outcome.overlapping.push(file);
+        }
     }
-    Ok(())
+    Ok(outcome)
+}
+
+/// For a file that won't stage (or unstage) on its own, the first of
+/// `spans` (start and end checkpoints, from the smallest run of turns to the
+/// largest) whose change to it does, tried on a scratch copy of the index so
+/// the real one isn't touched.
+pub fn fitting_span(root: &Path, file: &Path, spans: &[(String, String)], unstage: bool) -> Option<usize> {
+    let index = run(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).ok()?;
+    let index = path(index.trim_ascii_end());
+    let scratch = std::env::temp_dir().join(format!("chat-span-{}-{}", std::process::id(), rand::random::<u64>()));
+    let found = spans.iter().position(|(start, end)| {
+        let Ok(patch) = turn_patch(root, start, end, &[file.to_path_buf()]) else { return false };
+        if patch.is_empty() || std::fs::copy(&index, &scratch).is_err() {
+            return false;
+        }
+        apply_to_index(root, &patch, unstage, Some(&scratch))
+    });
+    let _ = std::fs::remove_file(&scratch);
+    found
 }
 
 /// A file's bytes at a checkpoint; `None` when it didn't exist then.
@@ -1191,6 +1238,17 @@ pub fn new_branch(dir: &Path, wanted: &str) -> Result<String, String> {
         .ok_or("Every name like this one is taken.")?;
     checked(command(&root).args(["switch", "-q", "-c"]).arg(&name).output())?;
     Ok(name)
+}
+
+/// Rename branch `from` to `to` in the checkout `dir` is in; the files and
+/// what's checked out stay as they are.
+pub fn rename_branch(dir: &Path, from: &str, to: &str) -> Result<(), String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    if run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{to}")]).is_ok() {
+        return Err(format!("There's already a branch called {to}."));
+    }
+    run(&root, &["branch", "-m", from, to]).map(|_| ())
 }
 
 /// Where a new worktree for `branch` of the repository whose main checkout is
@@ -1862,6 +1920,46 @@ mod tests {
         let s = snapshot(&r.0).unwrap();
         assert!(s.last_commit.is_none());
         assert!(s.entries[0].staged());
+    }
+    #[test]
+    fn stages_turns_apart_and_finds_what_takes_an_overlap() {
+        let r = Repo::new();
+        let lines = |n: std::ops::RangeInclusive<u32>| n.map(|i| format!("{i}\n")).collect::<String>();
+        r.write("f", &lines(1..=10));
+        r.write("g", "g\n");
+        r.stage("f");
+        r.stage("g");
+        r.commit();
+        // Turn 1 changes line 4 of f; turn 2 changes line 5 of f (next to it) and g.
+        let (_, t1_start) = checkpoint(&r.0).unwrap();
+        r.write("f", &lines(1..=10).replace("4\n", "four\n"));
+        let (_, t1_end) = checkpoint(&r.0).unwrap();
+        r.write("f", &lines(1..=10).replace("4\n", "four\n").replace("5\n", "five\n"));
+        r.write("g", "gee\n");
+        let (_, t2_end) = checkpoint(&r.0).unwrap();
+        let staged = |r: &Repo| String::from_utf8(run(&r.0, &["diff", "--cached"]).unwrap()).unwrap();
+
+        // Turn 2 alone: g goes in, f overlaps turn 1 and is left as it was.
+        let out = stage_turn(&r.0, &t1_end, &t2_end, false, &[]).unwrap();
+        assert_eq!(out.done, [PathBuf::from("g")]);
+        assert_eq!(out.overlapping, [PathBuf::from("f")]);
+        assert!(!staged(&r).contains("five"), "nothing of f is staged");
+        assert!(run(&r.0, &["diff", "--cached", "--name-only", "--diff-filter=U"]).unwrap().is_empty(), "no half-merged index");
+
+        // Turn 2 joined with turn 1 takes f, found on a scratch index.
+        let spans = [(t1_start.clone(), t2_end.clone())];
+        assert_eq!(fitting_span(&r.0, Path::new("f"), &spans, false), Some(0));
+        assert!(!staged(&r).contains("five"), "looking didn't touch the real index");
+        let out = stage_turn(&r.0, &t1_start, &t2_end, false, &[PathBuf::from("f")]).unwrap();
+        assert_eq!(out.done, [PathBuf::from("f")]);
+        let now = staged(&r);
+        assert!(now.contains("+four") && now.contains("+five"), "both turns' lines are staged: {now}");
+
+        // Unstaging turn 1 alone overlaps turn 2's staged line on top of it.
+        let out = stage_turn(&r.0, &t1_start, &t1_end, true, &[PathBuf::from("f")]).unwrap();
+        assert_eq!(out.overlapping, [PathBuf::from("f")]);
+        let later = [(t1_start.clone(), t2_end.clone())];
+        assert_eq!(fitting_span(&r.0, Path::new("f"), &later, true), Some(0), "joined with turn 2 it comes out");
     }
     #[test]
     fn lists_worktrees_main_first() {
