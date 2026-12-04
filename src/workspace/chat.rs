@@ -172,6 +172,19 @@ fn activity_runs(blocks: &[Block]) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
+/// How many blocks a thread lays out at first, from its end. A long thread
+/// was laid out whole on every frame, so every frame slowed with its length;
+/// "Show earlier" brings in the page before.
+pub(super) const PAGE: usize = 150;
+
+/// Where a thread's shown blocks begin when block `want` is the first one
+/// wanted. A run of activity is never cut: the page takes the whole run, so
+/// its summary line reads the same as when the thread is shown whole.
+fn page_start(blocks: &[Block], want: usize) -> usize {
+    let want = want.min(blocks.len());
+    activity_runs(blocks).into_iter().find(|r| r.start < want && want < r.end).map_or(want, |r| r.start)
+}
+
 /// A choice's mark: a round one for pick-one, a square one for pick-any.
 fn mark(colors: Palette, square: bool, on: bool) -> Div {
     div()
@@ -1073,7 +1086,7 @@ impl Workspace {
                     )),
             );
         }
-        list = list.children(self.block_rows(window, colors, scope, &sub.blocks, running, false, cx));
+        list = list.children(self.block_rows(window, colors, scope, &sub.blocks, 0, running, false, cx));
         if running {
             list = list.child(
                 row()
@@ -1651,7 +1664,74 @@ impl Workspace {
     /// the settings say. `scope` keys what's open or picked in them: a thread's
     /// id, or a subagent's. `live` keeps the last run open while work goes on;
     /// `selectable` ties the text into the transcript's selection.
-    fn block_rows(&self, window: &Window, colors: Palette, scope: usize, blocks: &[Block], live: bool, selectable: bool, cx: &mut Context<Self>) -> Vec<Div> {
+    /// The first of `thread`'s blocks to lay out this frame: its latest page,
+    /// or further back once "Show earlier" or a search result asked for it.
+    fn page_from(&self, thread: &Thread) -> usize {
+        let blocks = &thread.blocks;
+        let tail = page_start(blocks, blocks.len().saturating_sub(PAGE));
+        let mut pages = self.shown_from.borrow_mut();
+        let from = pages.entry(thread.id).or_insert(tail);
+        // Held at the end, the blocks above the view can go unseen: as output
+        // streams in, the page stays short instead of growing for good.
+        if self.follow && *from + 2 * PAGE < blocks.len() {
+            *from = tail;
+        }
+        // Find looks through what's laid out, so it gets the whole thread.
+        if self.thread_find_open {
+            *from = 0;
+        }
+        // A search result opens its thread at a block that may be further back.
+        if let Some(reveal) = &self.selection.borrow().reveal {
+            *from = (*from).min(page_start(blocks, reveal.block));
+        }
+        *from = (*from).min(blocks.len());
+        *from
+    }
+
+    /// The line at the top of a thread shown from block `from`, bringing in
+    /// the page before it.
+    fn show_earlier(&self, colors: Palette, thread: usize, from: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        row()
+            .id("show-earlier")
+            .debug_selector(|| "show-earlier".into())
+            .justify_center()
+            .h(px(28.))
+            .mb_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .text_size(px(crate::theme::scaled_ui(12.5)))
+            .text_color(rgb(colors.muted))
+            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+            .child(format!("Show earlier · {from} more"))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                let Some(t) = s.current_thread().filter(|t| t.id == thread) else { return };
+                let back = page_start(&t.blocks, from.saturating_sub(PAGE));
+                s.shown_from.borrow_mut().insert(thread, back);
+                s.follow = false;
+                s.keep_place.set(Some((s.transcript.max_offset().height, 3)));
+                cx.notify();
+            }))
+    }
+
+    /// After "Show earlier", once the blocks it brought in have been laid
+    /// out, move the view down by their height so it stays on what you were
+    /// reading instead of jumping to the new top.
+    fn keep_place_after_earlier(&self, window: &Window) {
+        let Some((before, frames)) = self.keep_place.get() else { return };
+        let after = self.transcript.max_offset().height;
+        if after != before {
+            let at = self.transcript.offset();
+            self.transcript.set_offset(point(at.x, at.y - (after - before)));
+            self.keep_place.set(None);
+        } else if frames > 0 {
+            self.keep_place.set(Some((before, frames - 1)));
+            window.request_animation_frame();
+        } else {
+            self.keep_place.set(None);
+        }
+    }
+
+    fn block_rows(&self, window: &Window, colors: Palette, scope: usize, blocks: &[Block], from: usize, live: bool, selectable: bool, cx: &mut Context<Self>) -> Vec<Div> {
         let on_link = self.link_opener(cx);
         let mut rows: Vec<Div> = Vec::new();
         let now = chrono::Local::now();
@@ -1666,7 +1746,8 @@ impl Workspace {
                 }
             }
         }
-        let mut skip_until = 0;
+        // Blocks before `from` aren't laid out at all.
+        let mut skip_until = from;
         for (i, block) in blocks.iter().enumerate() {
             if i < skip_until {
                 continue;
@@ -1744,6 +1825,8 @@ impl Workspace {
         };
         // Built before the segments are forgotten: it counts matches in them.
         let find_bar = self.thread_find_open.then(|| self.thread_find_bar(colors, cx));
+        let from = self.page_from(thread);
+        self.keep_place_after_earlier(window);
         // A picked search result is found among them too.
         self.resolve_reveal(window, colors);
         self.selection.borrow_mut().forget_layout();
@@ -1751,7 +1834,10 @@ impl Workspace {
         let mut list = col().px_5().pt_3().pb_5().gap(px(6.)).map(|s| {
             if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) }
         });
-        list = list.children(self.block_rows(window, colors, thread.id, &thread.blocks, thread.is_active(), true, cx));
+        if from > 0 {
+            list = list.child(self.show_earlier(colors, thread.id, from, cx));
+        }
+        list = list.children(self.block_rows(window, colors, thread.id, &thread.blocks, from, thread.is_active(), true, cx));
         for (n, queued) in thread.queued.iter().enumerate() {
             list = list.child(self.queued_block(colors, n, &queued.shown));
         }
@@ -1922,7 +2008,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    use super::{Mentions, activity_runs, activity_summary, replace_file_mentions, thought_lines};
+    use super::{Mentions, PAGE, activity_runs, activity_summary, page_start, replace_file_mentions, thought_lines};
     use crate::{agent::{Kind, Status}, model::{Block, ToolCall}};
 
     fn tool(kind: Kind, status: Status, file: Option<&str>) -> Block {
@@ -1936,6 +2022,25 @@ mod tests {
             locations: file.map(|f| vec![f.into()]).unwrap_or_default(),
             subagent: None,
         })
+    }
+
+    #[test]
+    fn a_long_thread_starts_on_its_latest_page_without_cutting_a_run() {
+        let mut blocks = Vec::new();
+        for n in 0..400 {
+            blocks.push(Block::Text(format!("message {n}")));
+        }
+        // From 0, the whole thread; past the end, nothing before the end.
+        assert_eq!(page_start(&blocks, 0), 0);
+        assert_eq!(page_start(&blocks, 999), 400);
+        assert_eq!(page_start(&blocks, 400 - PAGE), 400 - PAGE);
+        // A page never begins inside a run of tool calls: it takes the whole run.
+        blocks[245] = Block::Thought("Planning".into());
+        blocks[246] = tool(Kind::Read, Status::Done, None);
+        blocks[247] = tool(Kind::Execute, Status::Done, None);
+        assert_eq!(page_start(&blocks, 247), 245);
+        assert_eq!(page_start(&blocks, 245), 245);
+        assert_eq!(page_start(&blocks, 248), 248);
     }
 
     #[test]
