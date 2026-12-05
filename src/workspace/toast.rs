@@ -9,8 +9,10 @@ use gpui_component::{
     button::{Button, ButtonVariants as _},
 };
 
-/// How long a toast stays when the pointer isn't on it.
+/// How long a toast stays when the pointer isn't on it: failures long
+/// enough to read and act on, other news briefly.
 const SHOW_FOR: Duration = Duration::from_secs(8);
+const SHOW_NEWS_FOR: Duration = Duration::from_secs(4);
 
 /// What a toast is about, which picks its icon.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -95,8 +97,9 @@ impl Workspace {
     ) {
         self.toast_count += 1;
         let id = self.toast_count;
+        let wait = if kind == ToastKind::Error { SHOW_FOR } else { SHOW_NEWS_FOR };
         let dismiss = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SHOW_FOR).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |s, cx| s.expire_toast(id, cx));
         });
         self.toast = Some(Toast { id, kind, title: title.into(), detail, action, hovered: false, expired: false, _dismiss: dismiss });
@@ -196,7 +199,9 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.dismiss_toast(cx))),
                     ),
             );
-        Some(deferred(div().absolute().right(px(12.)).bottom(px(40.)).child(body)).with_priority(1))
+        // Top right, under the title bar: clear of the commit box and the
+        // composer along the bottom, which it used to cover.
+        Some(deferred(div().absolute().right(px(12.)).top(px(52.)).child(body)).with_priority(1))
     }
 
     /// The Git output tab: what the last failed Git command in a folder printed.

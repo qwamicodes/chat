@@ -1230,6 +1230,42 @@ impl Workspace {
         });
         // An interrupted thread with nothing typed offers to carry on instead.
         let resume = empty && thread.interrupted();
+        // While a turn runs and something's typed: queue it, or steer the turn.
+        let follow = (busy && !empty).then(|| {
+            let steers = follow_up == FollowUpMode::Steer && supports_steering;
+            let pill = |id: &'static str, text: &'static str, keys: &'static str, primary: bool, enabled: bool, tip: &'static str, steer: bool| {
+                row()
+                    .id(id)
+                    .h(px(26.))
+                    .px(px(10.))
+                    .ml_1()
+                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .map(|s| match (enabled, primary) {
+                        (false, _) => s.bg(rgb(colors.hover)).text_color(rgb(colors.quiet)),
+                        (true, true) => s.bg(rgb(colors.blue)).text_color(rgb(colors.primary_text)).cursor_pointer(),
+                        (true, false) => s.border_1().border_color(rgb(colors.border)).text_color(rgb(colors.text)).cursor_pointer().hover(|s| s.bg(rgb(colors.hover))),
+                    })
+                    .child(text)
+                    .child(div().opacity(0.7).child(keys))
+                    .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                    .when(enabled, |s| s.on_click(cx.listener(move |s, _, w, cx| s.send_now_as(steer, w, cx))))
+            };
+            let (queue_keys, steer_keys) = if steers { ("⌘↵", "↵") } else { ("↵", "⌘↵") };
+            row()
+                .child(pill("queue", "Queue", queue_keys, !steers, true, "Send once this turn ends", false))
+                .child(pill(
+                    "steer",
+                    "Steer",
+                    steer_keys,
+                    steers,
+                    supports_steering,
+                    if supports_steering { "Send into the running turn, to change its course" } else { "This agent can't take a message mid-turn; it can be queued" },
+                    true,
+                ))
+        });
         let send = row()
             .id("send")
             .size(px(26.))
@@ -1297,7 +1333,10 @@ impl Workspace {
                     .children(model)
                     .children(effort)
                     .children(stop)
-                    .child(send),
+                    .map(|s| match follow {
+                        Some(follow) => s.child(follow),
+                        None => s.child(send),
+                    }),
             );
         let composer = self.with_command_menu(composer, colors, window, cx);
         self.with_mention_menu(composer, colors, window, cx)

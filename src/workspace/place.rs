@@ -9,6 +9,7 @@ fn side_name(side: Side) -> &'static str {
         Side::Context => "context",
         Side::Changes => "changes",
         Side::Files => "files",
+        Side::Prs => "prs",
     }
 }
 

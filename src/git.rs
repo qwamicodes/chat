@@ -91,6 +91,8 @@ pub struct Snapshot {
     pub branches: Vec<String>,
     /// Remote branches with no local branch of the same name, as `origin/name`.
     pub remote_branches: Vec<String>,
+    /// A merge or rebase stopped part way, waiting on its conflicts.
+    pub progress: Option<Progress>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stash {
@@ -250,6 +252,17 @@ pub enum Operation {
     CreateBranch(String),
     /// Delete a local branch; without `force`, Git refuses one not merged yet.
     DeleteBranch { name: String, force: bool },
+    /// Bring in the upstream's commits: fast-forward only, or rebasing local
+    /// commits on top of them.
+    Pull { rebase: bool },
+    /// Merge another branch (local or `origin/name`) into the one checked out.
+    Merge(String),
+    /// Replay the checked-out branch's own commits on top of another branch.
+    Rebase(String),
+    /// Go on with a merge or rebase once its conflicts are resolved and staged.
+    Continue,
+    /// Give up a merge or rebase stopped on conflicts, back to how things were.
+    Abort,
     /// Remove a worktree's folder and its record; without `force`, Git
     /// refuses one with changes. `branch`, its branch, is deleted next if
     /// it's merged (see the Changes page's handling); else it stays.
@@ -425,7 +438,8 @@ pub fn snapshot(folder: &Path) -> Result<Snapshot, String> {
     let (branches, remote_branches) = run(&root, &["for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"])
         .map(|out| parse_branches(&out))
         .unwrap_or_default();
-    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, branches, remote_branches })
+    let progress = in_progress(&root);
+    Ok(Snapshot { root, git_dir, branch, entries, upstream, ahead, last_commit, worktrees, stashes, branches, remote_branches, progress })
 }
 /// `--numstat -z` records: counts and a path, or counts, nothing, and two paths for a rename.
 fn parse_numstat(bytes: &[u8]) -> Vec<(PathBuf, Option<(u32, u32)>)> {
@@ -1240,6 +1254,45 @@ pub fn new_branch(dir: &Path, wanted: &str) -> Result<String, String> {
     Ok(name)
 }
 
+/// Start branch `wanted` (numbered when taken) at `HEAD` in a new worktree
+/// under `~/.chat/worktrees`, for the repository `dir` is in. Returns where
+/// it is and the name it got.
+pub fn new_worktree_branch(dir: &Path, wanted: &str) -> Result<(PathBuf, String), String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let main = run(&root, &["worktree", "list", "--porcelain"])
+        .ok()
+        .and_then(|out| parse_worktrees(&out).into_iter().next().map(|w| w.path))
+        .unwrap_or_else(|| root.clone());
+    let taken = |name: &str| run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).is_ok();
+    let name = (1..100)
+        .map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted}-{n}") })
+        .find(|n| !taken(n))
+        .ok_or("Every name like this one is taken.")?;
+    let place = worktree_path(&main, &name).ok_or("No home folder to put the worktree in.")?;
+    add_worktree(&root, &place, &name, true)?;
+    Ok((place, name))
+}
+
+/// A merge or rebase stopped part way, waiting on its conflicts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Merge,
+    Rebase,
+}
+
+/// Whether the checkout at `root` is in the middle of a merge or rebase.
+pub fn in_progress(root: &Path) -> Option<Progress> {
+    let git_path = |name: &str| run(root, &["rev-parse", "--path-format=absolute", "--git-path", name]).ok().map(|p| path(p.trim_ascii_end()));
+    if ["rebase-merge", "rebase-apply"].iter().any(|n| git_path(n).is_some_and(|p| p.exists())) {
+        Some(Progress::Rebase)
+    } else if git_path("MERGE_HEAD").is_some_and(|p| p.exists()) {
+        Some(Progress::Merge)
+    } else {
+        None
+    }
+}
+
 /// Rename branch `from` to `to` in the checkout `dir` is in; the files and
 /// what's checked out stay as they are.
 pub fn rename_branch(dir: &Path, from: &str, to: &str) -> Result<(), String> {
@@ -1344,6 +1397,37 @@ pub fn operate(root: &Path, operation: Operation) -> Result<(), String> {
         Operation::CreateBranch(name) => {
             checked(command(root).args(["switch", "-q", "-c"]).arg(name.trim()).output())?;
         }
+        Operation::Pull { rebase } => {
+            // Never wait on a credential prompt nobody can see.
+            let mut cmd = command(root);
+            cmd.env("GIT_TERMINAL_PROMPT", "0").args(["pull", "-q", if rebase { "--rebase" } else { "--ff-only" }]);
+            checked(cmd.output())?;
+        }
+        Operation::Merge(branch) => {
+            checked(command(root).args(["merge", "--no-edit", "-q"]).arg(&branch).output())?;
+        }
+        Operation::Rebase(onto) => {
+            checked(command(root).args(["rebase", "-q"]).arg(&onto).output())?;
+        }
+        Operation::Continue => match in_progress(root) {
+            Some(Progress::Rebase) => {
+                // No editor to wait on: the commits keep their messages.
+                checked(command(root).env("GIT_EDITOR", "true").args(["rebase", "--continue"]).output())?;
+            }
+            Some(Progress::Merge) => {
+                checked(command(root).args(["commit", "--no-edit", "-q"]).output())?;
+            }
+            None => return Err("No merge or rebase is in progress.".into()),
+        },
+        Operation::Abort => match in_progress(root) {
+            Some(Progress::Rebase) => {
+                checked(command(root).args(["rebase", "--abort"]).output())?;
+            }
+            Some(Progress::Merge) => {
+                checked(command(root).args(["merge", "--abort"]).output())?;
+            }
+            None => return Err("No merge or rebase is in progress.".into()),
+        },
         Operation::RemoveWorktree { path, force, .. } => {
             let mut cmd = command(root);
             cmd.args(["worktree", "remove"]);
@@ -1960,6 +2044,42 @@ mod tests {
         assert_eq!(out.overlapping, [PathBuf::from("f")]);
         let later = [(t1_start.clone(), t2_end.clone())];
         assert_eq!(fitting_span(&r.0, Path::new("f"), &later, true), Some(0), "joined with turn 2 it comes out");
+    }
+    #[test]
+    fn merges_and_gives_up_a_conflicted_merge() {
+        let r = Repo::new();
+        r.write("a", "one\n");
+        r.stage("a");
+        r.commit();
+        let main = String::from_utf8(run(&r.0, &["branch", "--show-current"]).unwrap()).unwrap().trim().to_string();
+        run(&r.0, &["switch", "-q", "-c", "side"]).unwrap();
+        r.write("a", "side\n");
+        r.stage("a");
+        r.commit();
+        run(&r.0, &["switch", "-q", &main]).unwrap();
+        r.write("a", "main\n");
+        r.stage("a");
+        r.commit();
+        assert!(operate(&r.0, Operation::Merge("side".into())).is_err(), "the same line on both sides conflicts");
+        assert_eq!(in_progress(&r.0), Some(Progress::Merge));
+        assert_eq!(snapshot(&r.0).unwrap().progress, Some(Progress::Merge));
+        operate(&r.0, Operation::Abort).unwrap();
+        assert_eq!(in_progress(&r.0), None, "aborted, nothing in progress");
+        // A clean merge goes through.
+        r.write("b", "new\n");
+        r.stage("b");
+        r.commit();
+        run(&r.0, &["switch", "-q", "side"]).unwrap();
+        operate(&r.0, Operation::Rebase(main.clone())).unwrap_err();
+        operate(&r.0, Operation::Abort).unwrap();
+        run(&r.0, &["switch", "-q", &main]).unwrap();
+        run(&r.0, &["switch", "-q", "-c", "clean"]).unwrap();
+        r.write("c", "c\n");
+        r.stage("c");
+        r.commit();
+        run(&r.0, &["switch", "-q", &main]).unwrap();
+        operate(&r.0, Operation::Merge("clean".into())).unwrap();
+        assert!(r.0.join("c").exists(), "the merged branch's file is here");
     }
     #[test]
     fn lists_worktrees_main_first() {

@@ -821,11 +821,18 @@ impl Workspace {
     /// A change between two texts, as `diff_body` draws it, scrolling up and down
     /// as a whole and sideways under a fixed gutter.
     pub(super) fn diff_pane(&self, key: SharedString, source: LineSource, old: &str, new: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        self.diff_pane_with(key, source, old, new, false, window, cx)
+    }
+
+    /// A diff pane whose changed lines are drawn lighter when `faded`, as
+    /// for a change that's staged.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn diff_pane_with(&self, key: SharedString, source: LineSource, old: &str, new: &str, faded: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let name = source.path().to_string_lossy().into_owned();
         let this = cx.weak_entity();
         let select = Some((&this, &source, self.selected_rows(&source)));
-        let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors), faded: false };
+        let decor = Decor { symbol: self.symbol.as_ref(), link: self.servers.link.as_ref(), tints: tints(colors), faded };
         let cursor = self.cursor_line.get(&source).map(|&row| Cursor {
             row,
             blame: self.show_blame.then(|| self.diff_blame_for(&source, old, new, cx)).flatten(),

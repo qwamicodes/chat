@@ -73,6 +73,12 @@ fn operation_name(operation: &Operation) -> &'static str {
         Operation::CreateBranch(_) => "Create branch",
         Operation::DeleteBranch { .. } => "Delete branch",
         Operation::RemoveWorktree { .. } => "Remove worktree",
+        Operation::Pull { rebase: false } => "Pull",
+        Operation::Pull { rebase: true } => "Pull with rebase",
+        Operation::Merge(_) => "Merge",
+        Operation::Rebase(_) => "Rebase",
+        Operation::Continue => "Continue",
+        Operation::Abort => "Abort",
     }
 }
 
@@ -338,18 +344,23 @@ impl Workspace {
                         (root, snapshot)
                     }).collect();
                     let diff = selected.map(|(path, staged)| {
-                        let found = snapshots.iter().filter_map(|(_, s)| s.as_ref().ok()).find_map(|s| {
-                            let relative = path.strip_prefix(&s.root).ok()?;
-                            s.entries
-                                .iter()
-                                .find(|e| e.path == relative && if staged { e.staged() } else { e.unstaged() })
-                                .map(|e| (s, e))
-                        });
-                        let result = match found {
-                            Some((snapshot, entry)) => git::diff(&snapshot.root, entry, staged),
-                            None => Err(format!("Nothing {} in this file now.", if staged { "staged" } else { "unstaged" })),
+                        let found = |side: bool| {
+                            snapshots.iter().filter_map(|(_, s)| s.as_ref().ok()).find_map(|s| {
+                                let relative = path.strip_prefix(&s.root).ok()?;
+                                s.entries
+                                    .iter()
+                                    .find(|e| e.path == relative && if side { e.staged() } else { e.unstaged() })
+                                    .map(|e| (s, e))
+                            })
                         };
-                        ((path, staged), result)
+                        // As Zed keeps a file in view once it's staged: nothing left on
+                        // the side the tab asked for, the other side's change instead.
+                        let (result, shown) = match (found(staged), found(!staged)) {
+                            (Some((snapshot, entry)), _) => (git::diff(&snapshot.root, entry, staged), staged),
+                            (None, Some((snapshot, entry))) => (git::diff(&snapshot.root, entry, !staged), !staged),
+                            (None, None) => (Err(format!("Nothing {} in this file now.", if staged { "staged" } else { "unstaged" })), staged),
+                        };
+                        ((path, staged), result, shown)
                     });
                     (snapshots, diff)
                 })
@@ -366,7 +377,8 @@ impl Workspace {
                 if let Some(menu) = &s.popup {
                     menu.update(cx, |_, cx| cx.notify());
                 }
-                if let Some((key, diff)) = diff {
+                if let Some((key, diff, shown)) = diff {
+                    s.git_diff_sides.insert(key.clone(), shown);
                     s.git_diffs.insert(key, diff);
                 }
                 s.sync_git_watch();
@@ -701,7 +713,7 @@ impl Workspace {
 
     /// Start a thread whose agent works in `tree`, a worktree of the project
     /// folder `folder`. An empty thread is used if there is one.
-    fn start_in_worktree(&mut self, folder: PathBuf, tree: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn start_in_worktree(&mut self, folder: PathBuf, tree: PathBuf, cx: &mut Context<Self>) {
         let project = self.project;
         let main = self.projects[project].path.clone();
         self.start_thread(cx);
@@ -851,6 +863,132 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The Changes page's Git actions: pull, and merging or rebasing on
+    /// another branch, each from a list of branches.
+    fn git_actions(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let trigger = row()
+            .id("git-actions")
+            .size(px(24.))
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(rgb(colors.muted))
+            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+            .child(icon(IconName::Ellipsis).size(px(14.)))
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Pull, merge or rebase").build(w, cx));
+        self.popover_trigger("git-actions", trigger, Corner::TopRight, 280., None, |s, weak, _| {
+            let Some(snapshot) = s.git_snapshot() else { return Vec::new() };
+            let busy = s.git_busy || s.current_thread().is_some_and(|t| t.is_active());
+            let run = |operation: Operation| {
+                let weak = weak.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+                }
+            };
+            let tracked = snapshot.upstream.is_some();
+            let mut entries = vec![
+                crate::menu::Entry::Label(if busy { "Git · wait for the agent or Git to finish" } else { "Git" }.into()),
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new("Pull")
+                        .icon(IconName::ArrowDown)
+                        .detail(snapshot.upstream.clone().unwrap_or_else(|| "no upstream".into()))
+                        .description("Bring in the upstream's commits, only when that needs no merge.")
+                        .disabled(busy || !tracked)
+                        .on_click(run(Operation::Pull { rebase: false })),
+                ),
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new("Pull with rebase")
+                        .icon(IconName::ArrowDown)
+                        .description("Bring in the upstream's commits and put yours on top of them.")
+                        .disabled(busy || !tracked)
+                        .on_click(run(Operation::Pull { rebase: true })),
+                ),
+                crate::menu::Entry::Separator,
+            ];
+            // Every branch but the one checked out, local first, then remote.
+            let others: Vec<String> = snapshot
+                .branches
+                .iter()
+                .filter(|b| **b != snapshot.branch)
+                .chain(&snapshot.remote_branches)
+                .cloned()
+                .collect();
+            let submenu = |merge: bool| -> crate::menu::Builder {
+                let (weak, others) = (weak.clone(), others.clone());
+                std::rc::Rc::new(move |_: &App| {
+                    let mut out = vec![crate::menu::Entry::Label(if merge { "Merge in" } else { "Rebase onto" }.into())];
+                    for branch in &others {
+                        let (weak, branch) = (weak.clone(), branch.clone());
+                        let operation = if merge { Operation::Merge(branch.clone()) } else { Operation::Rebase(branch.clone()) };
+                        out.push(crate::menu::Entry::Item(crate::menu::Item::new(branch).icon(Glyph::Branch).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+                        })));
+                    }
+                    if others.is_empty() {
+                        out.push(crate::menu::Entry::Item(crate::menu::Item::new("No other branches").disabled(true)));
+                    }
+                    out
+                })
+            };
+            let current = snapshot.branch.clone();
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new(format!("Merge into {current}")).icon(Glyph::Branch).disabled(busy).submenu(submenu(true)),
+            ));
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new(format!("Rebase {current} onto")).icon(Glyph::Branch).disabled(busy).submenu(submenu(false)),
+            ));
+            entries
+        }, cx)
+    }
+
+    /// Over the Changes page during a merge or rebase stopped on conflicts:
+    /// what's going on, and going on with it or giving it up.
+    fn progress_banner(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Option<Div> {
+        let progress = snapshot.progress?;
+        let what = match progress {
+            git::Progress::Merge => "Merging",
+            git::Progress::Rebase => "Rebasing",
+        };
+        let busy = self.git_busy;
+        Some(
+            row()
+                .flex_shrink_0()
+                .mx_2()
+                .my_2()
+                .p_2()
+                .gap_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(colors.amber))
+                .bg(rgb(colors.hover))
+                .child(icon(IconName::TriangleAlert).size(px(13.)).flex_shrink_0().text_color(rgb(colors.amber)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(crate::theme::scaled_ui(12.5)))
+                        .child(format!("{what}: resolve the conflicts and stage them, then continue.")),
+                )
+                .child(
+                    Button::new("progress-abort")
+                        .xsmall()
+                        .ghost()
+                        .label("Abort")
+                        .tooltip("Give it up and go back to how things were")
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Abort, cx))),
+                )
+                .child(
+                    Button::new("progress-continue")
+                        .xsmall()
+                        .label("Continue")
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Continue, cx))),
+                ),
+        )
     }
 
     fn worktree_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
@@ -1269,8 +1407,10 @@ impl Workspace {
                 .border_color(rgb(colors.row_border))
                 .children(self.folder_picker(colors, cx))
                 .child(div().flex_1())
-                .child(self.worktree_picker(colors, &folder, snapshot, cx)),
+                .child(self.worktree_picker(colors, &folder, snapshot, cx))
+                .child(self.git_actions(cx)),
         );
+        page = page.children(self.progress_banner(colors, snapshot, cx));
 
         let sections = Section::ALL.map(|section| (section, section.entries(snapshot)));
         let open = match &self.tabs[self.active].kind {
@@ -1748,8 +1888,12 @@ impl Workspace {
     pub(super) fn git_diff_view(&self, path: &Path, staged: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let id = SharedString::from(format!("git-diff-{staged}-{}", path.display()));
+        // The side shown: the tab's own, or the other once its file moved across.
+        let shown = self.git_diff_sides.get(&(path.to_owned(), staged)).copied().unwrap_or(staged);
+        let moved = shown != staged;
         let body = match self.git_diffs.get(&(path.to_owned(), staged)) {
-            Some(Ok(git::Diff::Text { old, new })) => self.diff_pane(id, super::panes::LineSource::GitDiff(path.to_owned(), staged), old, new, window, cx),
+            // Staged since: its lines are drawn lighter, as Zed draws staged hunks.
+            Some(Ok(git::Diff::Text { old, new })) => self.diff_pane_with(id, super::panes::LineSource::GitDiff(path.to_owned(), shown), old, new, moved && shown, window, cx),
             Some(Ok(git::Diff::Image { old, new })) => super::media::image_diff(colors, old.as_ref(), new.as_ref(), self.settings.image_diff_stacked),
             Some(Ok(git::Diff::Binary)) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
             Some(Ok(git::Diff::Large)) => empty(colors, Glyph::FileDiff, "Large file", "This file is too large to diff here.").into_any_element(),
@@ -1778,8 +1922,13 @@ impl Workspace {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgb(colors.row_border))
-                    .child(label(colors, if staged { "Staged · HEAD → Index" } else { "Unstaged · Index → Working tree" }))
-                    .when_some(entry.and_then(|e| e.stat(staged)), |s, (adds, dels)| s.child(stat(colors, adds, dels)))
+                    .child(label(colors, match (shown, moved) {
+                        (true, false) => "Staged · HEAD → Index",
+                        (false, false) => "Unstaged · Index → Working tree",
+                        (true, true) => "All staged · HEAD → Index",
+                        (false, true) => "All unstaged · Index → Working tree",
+                    }))
+                    .when_some(entry.and_then(|e| e.stat(shown)), |s, (adds, dels)| s.child(stat(colors, adds, dels)))
                     .child(div().flex_1())
                     .when(image, |s| {
                         s.child(

@@ -40,9 +40,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-1", ShowContext, None),
         KeyBinding::new("cmd-2", ShowChanges, None),
         KeyBinding::new("cmd-3", ShowFiles, None),
+        KeyBinding::new("cmd-4", ShowPrs, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
         KeyBinding::new("cmd-shift-b", OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
+        KeyBinding::new("cmd-enter", SubmitOther, Some("Composer > Input")),
         KeyBinding::new(
             "shift-enter",
             gpui_component::input::Enter { secondary: false },

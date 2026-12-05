@@ -1117,10 +1117,9 @@ impl Workspace {
                 // Only once the file's repository has been read; until then it's unknown.
                 let snapshot = self.git_snapshots.values().filter_map(|s| s.as_ref().ok()).find(|s| path.starts_with(&s.root))?;
                 let relative = path.strip_prefix(&snapshot.root).ok()?;
-                let current = snapshot
-                    .entries
-                    .iter()
-                    .any(|e| e.path == relative && if *staged { e.staged() } else { e.unstaged() });
+                // Either side will do: a staged file's tab shows its staged change.
+                let current = snapshot.entries.iter().any(|e| e.path == relative && (e.staged() || e.unstaged()));
+                let _ = staged;
                 (!current).then_some(if *staged {
                     "Nothing is staged in this file anymore. This diff is out of date."
                 } else {

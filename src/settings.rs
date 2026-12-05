@@ -159,6 +159,10 @@ pub struct Settings {
     /// Where the window was left, to open there again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last: Option<LastPlace>,
+    /// `%` messages make their branch in a new worktree, with a thread of
+    /// its own, rather than in the folder on show.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub branch_as_worktree: bool,
     /// A file of rules the commit message writer follows, such as a shared
     /// AGENTS.md; without one, Chat's own `commit-instructions.md` if written.
     #[serde(skip_serializing_if = "Option::is_none")]

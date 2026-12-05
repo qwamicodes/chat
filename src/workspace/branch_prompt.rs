@@ -16,19 +16,29 @@ pub(super) const MARK: char = '%';
 /// Where the `%` marking a message for a new branch is, if it has one: at
 /// the very start, or anywhere as a word of its own. `50%` or `100%` don't
 /// count.
+/// `%%` asks for a new worktree instead.
 pub(super) fn mark_range(text: &str) -> Option<std::ops::Range<usize>> {
     let lead = text.len() - text.trim_start().len();
+    if text[lead..].starts_with("%%") {
+        return Some(lead..lead + 2);
+    }
     if text[lead..].starts_with(MARK) {
         return Some(lead..lead + MARK.len_utf8());
     }
     let mut at = 0;
     for word in text.split_inclusive(char::is_whitespace) {
-        if word.trim_end() == "%" {
-            return Some(at..at + 1);
+        let bare = word.trim_end();
+        if bare == "%" || bare == "%%" {
+            return Some(at..at + bare.len());
         }
         at += word.len();
     }
     None
+}
+
+/// Whether the message is marked `%%`: its branch goes in a new worktree.
+pub(super) fn wants_worktree(text: &str) -> bool {
+    mark_range(text).is_some_and(|r| &text[r] == "%%")
 }
 
 /// A message that runs on a new branch, without its `%`, a command used in
@@ -263,7 +273,7 @@ impl Workspace {
     /// A `%` message sent: make its branch now and send it, so the agent
     /// starts at once, already on it. The agent's name is used if it's in;
     /// otherwise a quick one, with the agent's offered as renames when ready.
-    pub(super) fn send_on_new_branch(&mut self, draft: super::composer::Draft, title: String, shown: String, text: String, cx: &mut Context<Self>) {
+    pub(super) fn send_on_new_branch(&mut self, draft: super::composer::Draft, title: String, shown: String, text: String, worktree: bool, cx: &mut Context<Self>) {
         let Some(t) = self.current_thread() else { return };
         let id = t.id;
         if t.is_active() {
@@ -292,10 +302,19 @@ impl Workspace {
                 guess(&message)
             }
         };
-        let task = cx.spawn(async move |this, cx| {
-            let made = cx.background_executor().spawn(async move { git::new_branch(&dir, &name) }).await;
-            let _ = this.update(cx, |s, cx| s.branch_made(id, made, cx));
-        });
+        let task = if worktree {
+            // In a worktree of its own, with a thread of its own there.
+            let folder = self.current_project().path.clone();
+            cx.spawn(async move |this, cx| {
+                let made = cx.background_executor().spawn(async move { git::new_worktree_branch(&dir, &name) }).await;
+                let _ = this.update(cx, |s, cx| s.worktree_made(id, folder, made, cx));
+            })
+        } else {
+            cx.spawn(async move |this, cx| {
+                let made = cx.background_executor().spawn(async move { git::new_branch(&dir, &name) }).await;
+                let _ = this.update(cx, |s, cx| s.branch_made(id, made, cx));
+            })
+        };
         self.branch_pending = Some(Pending { thread: id, draft, title, shown, text, _task: task });
         self.clear_composer = true;
         cx.notify();
@@ -321,6 +340,37 @@ impl Workspace {
                 self.show_toast("Couldn't make the branch", Some(error.into()), None, cx);
             }
         }
+        cx.notify();
+    }
+
+    /// The worktree for a `%%` message is made, or couldn't be: start a
+    /// thread in it and send the message there, or give the text back.
+    fn worktree_made(&mut self, thread: usize, folder: Option<PathBuf>, made: Result<(PathBuf, String), String>, cx: &mut Context<Self>) {
+        let Some(pending) = self.branch_pending.take().filter(|p| p.thread == thread) else { return };
+        match (made, folder) {
+            (Ok((path, name)), Some(folder)) => {
+                self.start_in_worktree(folder, path.clone(), cx);
+                let Some(new) = self.current_thread().map(|t| t.id) else { return };
+                if let Some(rename) = self.branch_rename.as_mut().filter(|r| r.thread == thread) {
+                    rename.thread = new;
+                    rename.dir = path;
+                    rename.branch = name.clone();
+                }
+                self.show_notice(super::toast::ToastKind::Success, format!("New worktree on {name}"), Some("Your message was sent in a new thread there.".into()), None, cx);
+                self.send_prompt(new, pending.title, pending.shown, pending.text, cx);
+            }
+            (Ok(_), None) => {
+                self.branch_rename = None;
+                self.refill_composer = Some(pending.draft);
+            }
+            (Err(error), _) => {
+                self.branch_rename = None;
+                self.refill_composer = Some(pending.draft);
+                self.show_toast("Couldn't make the worktree", Some(error.into()), None, cx);
+            }
+        }
+        self.git_revision += 1;
+        self.refresh_git(cx);
         cx.notify();
     }
 
@@ -367,7 +417,7 @@ impl Workspace {
         let mono = |text: String| div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(text);
         if let Some(p) = self.branch_pending.as_ref().filter(|p| Some(p.thread) == current) {
             let _ = p;
-            return Some(chip(row()).child(mark(true)).child(label(colors, "Making the branch and switching to it…")));
+            return Some(chip(row()).child(mark(true)).child(label(colors, "Making the branch, and switching to it or opening a worktree…")));
         }
         // A message being typed with `%`.
         if let Some(message) = self.branch_message(cx) {
@@ -376,7 +426,46 @@ impl Workspace {
                 Some((m, Naming::Asking(_))) if *m == message => (guess(&message), "The agent is naming it… send any time, it can be renamed", true),
                 _ => (guess(&message), "The agent names it once you pause typing", false),
             };
-            return Some(chip(row()).child(mark(working)).child(mono(name)).child(div().min_w_0().truncate().text_color(rgb(colors.muted)).child(note)));
+            // Where it goes: this folder, or a new worktree with a thread of its own.
+            let typed = self.composer.read(cx).value().to_string();
+            let forced = wants_worktree(&typed);
+            let worktree = forced || self.settings.branch_as_worktree;
+            let place = |id: &'static str, text: &'static str, on: bool| {
+                div()
+                    .id(id)
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .when(on, |s| s.bg(rgb(colors.blue)).text_color(rgb(colors.primary_text)))
+                    .when(!on, |s| s.text_color(rgb(colors.muted)))
+                    .when(!forced && !on, |s| {
+                        s.cursor_pointer().hover(|s| s.bg(rgb(colors.hover))).on_click(cx.listener(|s, _, _, cx| {
+                            s.settings.branch_as_worktree = !s.settings.branch_as_worktree;
+                            let _ = s.settings.save();
+                            cx.notify();
+                        }))
+                    })
+                    .child(text)
+            };
+            let switch = row()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .p(px(1.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(colors.border))
+                .child(place("branch-here", "This folder", !worktree))
+                .child(place("branch-worktree", "New worktree", worktree))
+                .id("branch-place")
+                .when(forced, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("%% asks for a new worktree").build(w, cx)))
+                .into_any_element();
+            return Some(
+                chip(row())
+                    .child(mark(working))
+                    .child(mono(name))
+                    .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.muted)).child(note))
+                    .child(switch),
+            );
         }
         // A branch made before the agent named it: its names, to rename to.
         let rename = self.branch_rename.as_ref().filter(|r| Some(r.thread) == current && !r.branch.is_empty())?;
@@ -433,6 +522,11 @@ mod tests {
         assert_eq!(super::unmark("fix the login % /review", &known).as_deref(), Some("/review fix the login"));
         assert_eq!(super::unmark("50% done", &known), None);
         assert_eq!(super::unmark("got to 100%", &known), None);
+        // `%%` asks for a worktree, wherever `%` could go.
+        assert_eq!(super::unmark("%% fix it", &known).as_deref(), Some("fix it"));
+        assert_eq!(super::unmark("fix it %%", &known).as_deref(), Some("fix it"));
+        assert!(super::wants_worktree("%% fix it") && super::wants_worktree("fix it %%"));
+        assert!(!super::wants_worktree("% fix it") && !super::wants_worktree("50%% off"));
         assert_eq!(super::about("/review the login screen"), "the login screen");
     }
 

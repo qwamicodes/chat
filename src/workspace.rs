@@ -39,6 +39,7 @@ mod turns;
 mod place;
 mod branch_prompt;
 mod plan_view;
+mod prs;
 mod usage;
 pub use terminal::init_terminal_keys;
 pub use syntax::editor_theme;
@@ -77,9 +78,13 @@ actions!(
         NextTab,
         PreviousTab,
         Submit,
+        // Send the other way from the Preferences default while a turn runs:
+        // queue when the default steers, steer when it queues.
+        SubmitOther,
         ShowContext,
         ShowChanges,
         ShowFiles,
+        ShowPrs,
         OpenTerminal,
         OpenBrowser,
         OpenPreferences,
@@ -153,14 +158,16 @@ pub enum Side {
     Context,
     Changes,
     Files,
+    Prs,
 }
 impl Side {
-    pub const ALL: [Side; 3] = [Side::Context, Side::Changes, Side::Files];
+    pub const ALL: [Side; 4] = [Side::Context, Side::Changes, Side::Files, Side::Prs];
     pub fn title(self) -> &'static str {
         match self {
             Side::Context => "Context",
             Side::Changes => "Changes",
             Side::Files => "Files",
+            Side::Prs => "PRs",
         }
     }
 }
@@ -415,6 +422,9 @@ pub struct Workspace {
     plan_explains: HashMap<plan_view::ExplainKey, plan_view::Explained>,
     /// The agent's names for the `%` message being typed, by what it's about.
     branch_naming: Option<(String, branch_prompt::Naming)>,
+    /// How the next message sent goes while a turn runs, when picked for it
+    /// alone: steering (true) or queued.
+    steer_override: Option<bool>,
     /// A branch made for a `%` message before the agent named it, with the
     /// agent's names to rename it to.
     branch_rename: Option<branch_prompt::Rename>,
@@ -427,6 +437,13 @@ pub struct Workspace {
     /// Files being edited in turns' changes tabs, by start, end and path in
     /// the checkout, with the file's full path: their editors stay open.
     turn_editing: HashMap<(String, String, PathBuf), PathBuf>,
+    /// For each Changes diff tab, the side it shows: its own, or the other
+    /// once everything in its file moved across.
+    git_diff_sides: HashMap<(PathBuf, bool), bool>,
+    /// Each repository's pull requests, by its root, for the PRs page.
+    prs: HashMap<PathBuf, prs::Prs>,
+    /// Repositories whose PRs have been asked for, so a page shown asks once.
+    prs_asked: RefCell<HashSet<PathBuf>>,
     /// Files in turns' changes tabs that overlapped another turn when staged:
     /// start, end, path.
     turn_overlaps: HashMap<(String, String, PathBuf), turns::Overlap>,
@@ -716,9 +733,13 @@ impl Workspace {
             branch_pending: None,
             branch_naming: None,
             branch_rename: None,
+            steer_override: None,
             plan_explains: HashMap::new(),
             refill_composer: None,
             turn_overlaps: HashMap::new(),
+            prs: HashMap::new(),
+            prs_asked: RefCell::default(),
+            git_diff_sides: HashMap::new(),
             turn_editing: HashMap::new(),
             turn_folded: HashSet::new(),
             turn_reveal: RefCell::default(),
@@ -1985,7 +2006,9 @@ impl Workspace {
         {
             if self.branch_pending.is_none() {
                 let typed = self.composer.read(cx).content().clone();
-                self.send_on_new_branch(typed, title, shown, text, cx);
+                // `%%`, or the chip's switch, sends it to a new worktree.
+                let worktree = branch_prompt::wants_worktree(typed.text.as_str()) || self.settings.branch_as_worktree;
+                self.send_on_new_branch(typed, title, shown, text, worktree, cx);
             }
             return;
         }
@@ -2010,9 +2033,18 @@ impl Workspace {
         self.send_prompt(id, title, shown, text, cx);
     }
 
+    /// Send what's typed, steering the running turn (`steer`) or queueing
+    /// for after it, whatever the Preferences say.
+    pub(super) fn send_now_as(&mut self, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.steer_override = Some(steer);
+        self.submit(&Submit, window, cx);
+        self.steer_override = None;
+    }
+
     /// Send a message in thread `id`, starting its agent if it has none.
     fn send_prompt(&mut self, id: usize, title: String, shown: String, text: String, cx: &mut Context<Self>) {
         let mode = self.settings.follow_up_mode;
+        let steer = self.steer_override.take().unwrap_or(mode == FollowUpMode::Steer);
         let Some((project, index)) = self
             .projects
             .iter()
@@ -2029,7 +2061,7 @@ impl Workspace {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
         let id = thread.id;
-        thread.submit(shown, text, mode == FollowUpMode::Steer);
+        thread.submit(shown, text, steer);
         self.sync_checkpoints(cx);
         self.quote_marks.retain(|m| m.thread != id);
         self.clear_composer = true;
@@ -2717,6 +2749,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_thread))
             .on_action(cx.listener(Self::add_project))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(|s, _: &SubmitOther, window, cx| {
+                let steers = s.settings.follow_up_mode == FollowUpMode::Steer;
+                s.send_now_as(!steers, window, cx);
+            }))
             .on_action(cx.listener(Self::add_to_chat))
             .on_action(cx.listener(|s, _: &ToggleThreads, _, cx| {
                 s.threads_open = !s.threads_open;
@@ -2745,6 +2781,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ShowContext, _, cx| s.show_side(Side::Context, cx)))
             .on_action(cx.listener(|s, _: &ShowChanges, _, cx| s.show_side(Side::Changes, cx)))
             .on_action(cx.listener(|s, _: &ShowFiles, _, cx| s.show_side(Side::Files, cx)))
+            .on_action(cx.listener(|s, _: &ShowPrs, _, cx| s.show_side(Side::Prs, cx)))
             .on_action(cx.listener(|s, _: &OpenTerminal, window, cx| s.open_terminal(window, cx)))
             .on_action(cx.listener(|s, _: &OpenBrowser, window, cx| {
                 s.open_browser(None, window, cx);

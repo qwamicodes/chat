@@ -9,6 +9,7 @@ fn side_glyph(side: Side) -> Icon {
         Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
+        Side::Prs => IconName::GitHub.into(),
     }
 }
 
@@ -542,6 +543,7 @@ impl Workspace {
                 Side::Context => self.context_page(cx),
                 Side::Changes => self.changes_page(cx),
                 Side::Files => self.files_page(cx),
+                Side::Prs => self.prs_page(cx),
             };
             div()
                 .relative()
