@@ -1,7 +1,7 @@
 //! The workspace's language servers: one per server and project root, started
 //! the first time a file it serves opens in a tab and kept while the app runs.
 //! Open files are sent as they are on disk and sent again when they change there.
-use super::panes::{LineKind, LineSource, diff_lines};
+use super::panes::{LineKind, LineSource};
 use super::symbols::{ServerMarks, SymbolMark, word_at};
 use super::*;
 use crate::lsp::{self, Client, Encoding, Incoming, Server, ServerSpec, Status, position};
@@ -466,24 +466,58 @@ impl Workspace {
     }
 
     /// Files may have changed on disk: show the open ones as they are now, and
-    /// send servers the ones that changed.
+    /// send servers the ones that changed. The files are read off the UI
+    /// thread; this runs whenever the watcher fires or the window is focused,
+    /// and with many large files open, reading them here made the window stall.
     pub(super) fn lsp_sync(&mut self, cx: &mut Context<Self>) {
+        let mut paths: Vec<PathBuf> = self.edits.keys().cloned().collect();
+        paths.extend(self.files.keys().filter(|p| !self.edits.contains_key(*p)).cloned());
+        for server in self.servers.all.values() {
+            paths.extend(server.documents().filter(|p| !self.edits.contains_key(*p)).cloned());
+        }
+        paths.sort();
+        paths.dedup();
+        if paths.is_empty() {
+            return;
+        }
+        self.lsp_sync_generation += 1;
+        let generation = self.lsp_sync_generation;
+        cx.spawn(async move |this, cx| {
+            let disk: HashMap<PathBuf, String> = cx
+                .background_executor()
+                .spawn(async move { paths.into_iter().filter_map(|p| read_text(&p).map(|t| (p, t))).collect() })
+                .await;
+            this.update(cx, |s, cx| {
+                // A later reading is on its way, and is the one to show.
+                if s.lsp_sync_generation == generation {
+                    s.apply_disk(disk, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show what [`Self::lsp_sync`] read from disk.
+    fn apply_disk(&mut self, disk: HashMap<PathBuf, String>, cx: &mut Context<Self>) {
         // A file in an editor follows the editor; its editor takes what changed
         // on disk, or asks when there are unsaved edits.
         let edited: Vec<PathBuf> = self.edits.keys().cloned().collect();
         for path in &edited {
-            if let Some(disk) = read_text(path) {
-                self.edit_changed_on_disk(path, &disk, cx);
+            if let Some(text) = disk.get(path) {
+                self.edit_changed_on_disk(path, text, cx);
             }
         }
         let stale: Vec<PathBuf> = self
             .files
             .iter()
             .filter(|(path, _)| !self.edits.contains_key(*path))
-            .filter_map(|(path, view)| view.as_ref().ok().filter(|v| read_text(path).is_some_and(|t| t != v.text)).map(|_| path.clone()))
+            .filter_map(|(path, view)| view.as_ref().ok().filter(|v| disk.get(path).is_some_and(|t| *t != v.text)).map(|_| path.clone()))
             .collect();
         for path in stale {
-            self.files.insert(path.clone(), read_lines(&path));
+            if let Some(text) = disk.get(&path) {
+                self.files.insert(path.clone(), Ok(Rc::new(FileView::from_text(text.clone()))));
+            }
             // The server's ranges were for the old text.
             if let Some(mark) = self.symbol.as_mut().filter(|m| source_path(&m.source) == *path) {
                 mark.server = None;
@@ -495,7 +529,7 @@ impl Workspace {
                 // What's typed, for a file in an editor; else what's on disk.
                 let text = match self.files.get(&path) {
                     Some(Ok(view)) if self.edits.contains_key(&path) => Some(view.text.clone()),
-                    _ => read_text(&path),
+                    _ => disk.get(&path).cloned(),
                 };
                 if let Some(text) = text {
                     server.update(&path, text);
@@ -566,8 +600,9 @@ impl Workspace {
                 (file.text == doc).then_some(row)?
             }
             LineSource::Diff(_) | LineSource::GitDiff(..) | LineSource::Commit(..) => {
-                let (old, new) = self.diff_sides(source)?;
-                let shown_line = diff_lines(&old, &new).into_iter().nth(row)?;
+                let (_, new) = self.diff_sides(source)?;
+                let rows = self.diff_rows(source)?;
+                let shown_line = rows.lines.get(row)?;
                 let n = shown_line.new.filter(|_| shown_line.kind != LineKind::Del)?;
                 position::line_map(&new, doc).get(n - 1).copied().flatten()?
             }
@@ -584,8 +619,7 @@ impl Workspace {
                 _ => None,
             },
             _ => {
-                let (old, new) = self.diff_sides(source)?;
-                diff_lines(&old, &new).into_iter().nth(row).map(|l| l.text.into())
+self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
             }
         }
     }
@@ -652,9 +686,9 @@ impl Workspace {
         match source {
             LineSource::File(_) => {}
             _ => {
-                let (old, new) = self.diff_sides(source)?;
+                let (_, new) = self.diff_sides(source)?;
                 let map = position::line_map(&new, doc);
-                for (row, line) in diff_lines(&old, &new).iter().enumerate() {
+                for (row, line) in self.diff_rows(source)?.lines.iter().enumerate() {
                     match line.new.filter(|_| line.kind != LineKind::Del).and_then(|n| map.get(n - 1).copied().flatten()) {
                         Some(k) => rows_of.entry(k).or_default().push(row),
                         None if line.kind != LineKind::Hunk => {
@@ -871,7 +905,12 @@ impl Workspace {
         }
         let Some(range) = at.and_then(|ix| word_at(line, ix)) else { return };
         let word = line[range.clone()].to_string();
-        let origin = Spot { row: matches!(source, LineSource::File(_)).then_some(row), tab: tab_of(&source) };
+        // A commit's file shows in the graph or in a tab of its own: back to whichever it was.
+        let tab = match &source {
+            LineSource::Commit(..) => self.tabs[self.active].kind.clone(),
+            _ => tab_of(&source),
+        };
+        let origin = Spot { row: matches!(source, LineSource::File(_)).then_some(row), tab };
         let asked: LocalBoxFuture<'static, anyhow::Result<Locations>>;
         let id;
         if let Some(target) = self.target(&source, row, range.start) {
@@ -1093,11 +1132,11 @@ impl Workspace {
                                 super::ui::col()
                                     .px_3()
                                     .py_2()
-                                    .font_family(mono())
+                                    .mono_font()
                                     .text_size(px(crate::theme::mono_size()))
                                     .text_color(rgb(colors.code))
                                     .children(lines.into_iter().enumerate().map(|(i, line)| {
-                                        let styles = marks.as_ref().and_then(|m| m.line(colors.dark, i)).cloned().unwrap_or_default();
+                                        let styles = marks.as_ref().and_then(|m| m.line(colors.dark, i)).unwrap_or_default();
                                         let styled = StyledText::new(line.clone()).with_highlights(styles);
                                         let layout = styled.layout().clone();
                                         div().min_h(px(4.)).child(select::selectable(&selection, (n, i), layout, line, styled.into_any_element(), tint))

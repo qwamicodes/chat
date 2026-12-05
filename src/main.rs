@@ -1,25 +1,11 @@
-mod agent;
-mod canvas;
-mod copy;
-mod editors;
-mod icons;
-mod git;
-mod git_watch;
-mod graph;
-mod lsp;
-mod menu;
-mod missions;
-mod model;
-mod notify;
-mod pasteboard;
-mod remote;
-mod settings;
-mod stats;
-mod store;
-mod theme;
-mod trash;
+// The non-UI half lives in crates/core; re-exported here so `crate::agent`
+// and friends keep resolving across the app.
+use chat_core::{
+    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, remote,
+    settings, stats, store, worktree_tool,
+};
+use chat_widgets::{menu, theme};
 mod workspace;
-mod worktree_tool;
 use gpui::*;
 use gpui_component::{Root, TitleBar};
 use workspace::*;
@@ -42,6 +28,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", ShowFiles, None),
         KeyBinding::new("cmd-4", ShowPrs, None),
         KeyBinding::new("ctrl-`", OpenTerminal, None),
+        KeyBinding::new("cmd-shift-t", OpenTerminal, None),
         KeyBinding::new("cmd-shift-b", OpenBrowser, None),
         KeyBinding::new("enter", Submit, Some("Composer > Input")),
         KeyBinding::new("cmd-enter", SubmitOther, Some("Composer > Input")),
@@ -81,6 +68,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", FoundUp, Some("FileFind > Input")),
         KeyBinding::new("down", FoundDown, Some("FileFind > Input")),
         KeyBinding::new("escape", CloseFileFind, Some("FileFind > Input")),
+        // The ⌘ K panel: tabs, threads, projects and commands in one list.
+        KeyBinding::new("cmd-k", OpenLauncher, None),
+        KeyBinding::new("enter", LauncherPick, Some("Launcher > Input")),
+        KeyBinding::new("up", LauncherUp, Some("Launcher > Input")),
+        KeyBinding::new("down", LauncherDown, Some("Launcher > Input")),
+        KeyBinding::new("escape", CloseLauncher, Some("Launcher > Input")),
     ]
 }
 
@@ -90,6 +83,8 @@ fn main() {
         worktree_tool::serve(&args[1..]);
         return;
     }
+    // The login shell's PATH takes a moment; find it before anything needs it.
+    chat_core::agent::warm_shell_path();
     let app = Application::new().with_assets(icons::Assets);
     // Files opened with Chat from Finder (its Open With menu, or dropped on
     // the Dock icon) arrive here, before the app is up when they launched it.
@@ -100,15 +95,17 @@ fn main() {
     app.run(move |cx| {
         gpui_component::init(cx);
         theme::init(cx);
-        workspace::init_terminal_keys(cx);
         cx.bind_keys(key_bindings());
+        // After the app's keys: a context-free binding ties with the deepest
+        // context, and the later one wins, so the terminal's ⌘ F must come last.
+        workspace::init_terminal_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_app_quit(|_| async { worktree_tool::cleanup() }).detach();
         cx.set_menus(vec![
             Menu {
                 name: "Chat".into(),
                 items: vec![
-                    MenuItem::action("Settings…", OpenPreferences),
+                    MenuItem::action("Preferences…", OpenPreferences),
                     MenuItem::separator(),
                     MenuItem::action("Quit Chat", Quit),
                 ],

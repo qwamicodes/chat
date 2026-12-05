@@ -10,31 +10,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
 };
 
-/// What starts a message that runs on a new branch.
-pub(super) const MARK: char = '%';
-
-/// Where the `%` marking a message for a new branch is, if it has one: at
-/// the very start, or anywhere as a word of its own. `50%` or `100%` don't
-/// count.
-/// `%%` asks for a new worktree instead.
-pub(super) fn mark_range(text: &str) -> Option<std::ops::Range<usize>> {
-    let lead = text.len() - text.trim_start().len();
-    if text[lead..].starts_with("%%") {
-        return Some(lead..lead + 2);
-    }
-    if text[lead..].starts_with(MARK) {
-        return Some(lead..lead + MARK.len_utf8());
-    }
-    let mut at = 0;
-    for word in text.split_inclusive(char::is_whitespace) {
-        let bare = word.trim_end();
-        if bare == "%" || bare == "%%" {
-            return Some(at..at + bare.len());
-        }
-        at += word.len();
-    }
-    None
-}
+pub(super) use chat_widgets::composer::mark_range;
 
 /// Whether the message is marked `%%`: its branch goes in a new worktree.
 pub(super) fn wants_worktree(text: &str) -> bool {

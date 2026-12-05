@@ -71,6 +71,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = C4A000000000000000000020 /* Build configuration list for PBXNativeTarget "Chat" */;
 			buildPhases = (
+				C4A000000000000000000030 /* Check ChatBridge header */,
 				C4A000000000000000000007 /* Sources */,
 				C4A000000000000000000003 /* Frameworks */,
 				C4A000000000000000000008 /* Resources */,
@@ -125,6 +126,33 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		C4A000000000000000000030 /* Check ChatBridge header */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/bridge/include/chat_bridge.h",
+				"$(SRCROOT)/bridge/src/lib.rs",
+				"$(SRCROOT)/ChatBridge.xcframework/Info.plist",
+				"$(SRCROOT)/ChatBridge.xcframework/ios-arm64/Headers/chat_bridge.h",
+				"$(SRCROOT)/ChatBridge.xcframework/ios-arm64-simulator/Headers/chat_bridge.h",
+			);
+			name = "Check ChatBridge header";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# The bridge is built outside Xcode (scripts/build-bridge.sh). Stop here if the\n# xcframework is missing or its header differs from the one generated from\n# bridge/src/lib.rs, rather than failing later with confusing Swift errors.\nfix=\"run mobile/scripts/build-bridge.sh, then build again\"\nfor slice in ios-arm64 ios-arm64-simulator; do\n  built=\"$SRCROOT/ChatBridge.xcframework/$slice/Headers/chat_bridge.h\"\n  if [ ! -f \"$built\" ]; then\n    echo \"error: ChatBridge.xcframework ($slice) is missing: $fix.\"\n    exit 1\n  fi\n  if ! cmp -s \"$SRCROOT/bridge/include/chat_bridge.h\" \"$built\"; then\n    echo \"error: ChatBridge.xcframework is stale: its chat_bridge.h differs from bridge/include/chat_bridge.h. To fix, $fix.\"\n    exit 1\n  fi\ndone\nif [ \"$SRCROOT/bridge/src/lib.rs\" -nt \"$SRCROOT/ChatBridge.xcframework/Info.plist\" ]; then\n  echo \"warning: bridge/src/lib.rs changed since ChatBridge.xcframework was built; $fix.\"\nfi\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		C4A000000000000000000007 /* Sources */ = {

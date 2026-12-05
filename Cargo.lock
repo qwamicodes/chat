@@ -1095,12 +1095,43 @@ dependencies = [
 name = "chat"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "block2",
+ "chat-core",
+ "chat-widgets",
+ "chrono",
+ "futures",
+ "gpui",
+ "gpui-component",
+ "hex",
+ "ignore",
+ "image",
+ "lb-wry",
+ "lsp-types",
+ "notify",
+ "objc",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "qrcode",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+]
+
+[[package]]
+name = "chat-core"
+version = "0.1.0"
+dependencies = [
  "agent-client-protocol",
- "alacritty_terminal",
  "anyhow",
  "base64 0.22.1",
  "block",
- "block2",
  "chrono",
  "cocoa 0.26.0",
  "data-encoding",
@@ -1111,19 +1142,11 @@ dependencies = [
  "hex",
  "ignore",
  "image",
- "imagesize",
  "iroh",
- "lb-wry",
  "lsp-types",
  "markdown",
  "notify",
  "objc",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-web-kit",
- "qrcode",
  "rand 0.9.5",
  "rusqlite",
  "security-framework",
@@ -1132,6 +1155,22 @@ dependencies = [
  "sha2 0.10.9",
  "similar",
  "tokio",
+]
+
+[[package]]
+name = "chat-widgets"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "chat-core",
+ "futures",
+ "gpui",
+ "gpui-component",
+ "imagesize",
+ "markdown",
+ "serde",
+ "serde_json",
  "unicode-segmentation",
 ]
 

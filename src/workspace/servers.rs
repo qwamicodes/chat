@@ -180,12 +180,12 @@ impl Workspace {
             .track_scroll(scroll.clone())
             .size_full()
             .py_2()
-            .font_family(mono())
+            .mono_font()
             .text_size(px(crate::theme::mono_size()))
             .into_any_element()
         };
         // The 8px gutter stands for the rows' padding beyond the 16 `scroll_sideways` allows.
-        let body = if count == 0 { body } else { self.scroll_sideways(sideways, longest, 8., window, body, cx).into_any_element() };
+        let body = if count == 0 { body } else { self.scroll_sideways(sideways, longest, 8., super::panes::glyph_width(window), body, cx).into_any_element() };
         col()
             .size_full()
             .child(header)
@@ -340,7 +340,7 @@ impl Workspace {
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
             .child(icon(Glyph::Zap).size(px(14.)).text_color(rgb(tint)))
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx));
+            .when(!self.popover_open(SERVERS), |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Language servers").build(w, cx)));
         Some(self.popover_trigger(SERVERS, trigger, Corner::BottomLeft, 260., None, servers_menu, cx).into_any_element())
     }
 }

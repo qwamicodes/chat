@@ -84,6 +84,24 @@ pub(super) fn quote_mention(text: &str) -> FileMention {
     snippet(&format!("“{label}”"), "quote".into(), format!("\n\n{quoted}\n\n"), Glyph::Message.path())
 }
 
+pub(super) use chat_widgets::mention::{ABOUT, Comment};
+
+/// `base` (a quote's or lines' chip) with `text` said about it: drawn the same,
+/// sending what it quotes and then the comment, and keeping the comment.
+pub(super) fn comment_mention(base: FileMention, about: &str, text: &str, span: Option<(super::select::Point2, super::select::Point2)>) -> FileMention {
+    let mut about: String = about.trim().to_string();
+    if about.chars().count() > ABOUT {
+        about = about.chars().take(ABOUT).collect::<String>().trim_end().to_string() + "…";
+    }
+    let text = text.trim();
+    let comment = Comment { about, text: text.to_string(), span };
+    FileMention {
+        sent: format!("{}\n\n{text}\n\n", base.sent.trim_end()),
+        reference: comment.reference(),
+        ..base
+    }
+}
+
 /// Lines of a file, by their 1-based numbers.
 pub(super) fn file_lines_mention(path: &Path, root: Option<&Path>, first: usize, last: usize, text: &str) -> FileMention {
     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -477,7 +495,7 @@ impl Workspace {
                         )
                         .flex_1()
                         .min_w_0()
-                        .when(matches!(item.kind, Kind::Symbol(_)), |s| s.font_family(mono()).text_size(px(crate::theme::mono_size()))),
+                        .when(matches!(item.kind, Kind::Symbol(_)), |s| s.mono_font().text_size(px(crate::theme::mono_size()))),
                     )
                     .when_some(if let Kind::Symbol(kind) = item.kind { Some(kind) } else { None }, |s, kind| {
                         s.child(label(colors, kind).text_size(px(crate::theme::scaled_ui(11.))))
@@ -552,6 +570,34 @@ impl Workspace {
 mod tests {
     use super::{code_block, file_lines_mention, query_at, quote_mention, symbols};
     use std::path::Path;
+
+    /// A comment survives the trip into a sent message and back: written out
+    /// as the transcript keeps it, then read by the chip and by the marks.
+    #[test]
+    fn comments_survive_being_sent() {
+        use super::super::{comments, composer::Draft, composer_view};
+        use super::{comment_mention, quote_mention};
+        let tricky = "Use `a < b` & \\escape\n“that” [here] > there — 100%\nok";
+        let span = Some((((3, 1), 4), ((3, 2), 9)));
+        let chip = comment_mention(quote_mention("the eyes <go> to the message & then"), "the eyes <go> to the message & then", tricky, span);
+        let mut draft = Draft::chip(chip);
+        draft.push_text(" and more");
+        let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
+        let (text, chips, comments) = chat_widgets::md::read_message(&shown);
+        assert_eq!(chips, 1, "still one chip: {shown}");
+        assert_eq!(comments.len(), 1);
+        let comment = &comments[0];
+        assert_eq!(comment.text, tricky.trim());
+        assert_eq!(comment.about, "the eyes <go> to the message & then");
+        assert_eq!(comment.span, span);
+        assert!(text.ends_with(" and more"));
+        let marks: Vec<_> = comments::sent_comments(&shown).collect();
+        assert_eq!(marks, [comment.clone()], "the marks read it too");
+        // What the agent gets: the quote, then the comment.
+        let sent = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
+        assert!(sent.contains("> the eyes <go> to the message & then"));
+        assert!(sent.contains(tricky.trim()));
+    }
 
     #[test]
     fn fences_outlast_backticks_inside() {

@@ -112,7 +112,11 @@ impl Workspace {
 
     /// A project's tabs: the ones showing, or those put away with it.
     fn project_tabs(&mut self, project: usize) -> Option<&mut Vec<Tab>> {
-        if project == self.project { Some(&mut self.tabs) } else { self.views.get_mut(&project).map(|v| &mut v.tabs) }
+        if project == self.project {
+            return Some(&mut self.tabs);
+        }
+        let id = self.projects.get(project)?.id;
+        self.views.get_mut(&id).map(|v| &mut v.tabs)
     }
 
     /// The page a thread's agent works with: its own tab, or else the project's

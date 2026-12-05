@@ -8,7 +8,7 @@ use crate::{
     theme::{DEFAULT_MONO, SYSTEM_UI},
 };
 use gpui_component::{
-    Disableable, IconName, Sizable,
+    Disableable, IconName, Root, Sizable, TitleBar,
     button::{Button, ButtonVariants},
     kbd::Kbd,
     radio::Radio,
@@ -44,6 +44,19 @@ const SUGGESTED_UI: &[&str] = &["SF Pro", "Inter", "Helvetica Neue", "IBM Plex S
 const SAMPLE: &str = "fn open(&mut self, kind: TabKind) -> usize {\n\t// Focus the tab if it's already open.\n\tself.tabs.iter().position(|t| t.kind == kind).unwrap_or(0)\n}";
 
 /// Tab widths offered; anything 1–8 in the settings file is honoured.
+/// Weights offered for the code font; a family without one draws its nearest.
+const MONO_WEIGHTS: &[(u16, &str)] = &[
+    (100, "Thin"),
+    (200, "Extra Light"),
+    (300, "Light"),
+    (400, "Regular"),
+    (500, "Medium"),
+    (600, "Semibold"),
+    (700, "Bold"),
+    (800, "Extra Bold"),
+    (900, "Black"),
+];
+
 const TAB_WIDTHS: &[usize] = &[2, 4, 8];
 
 /// The choices for how thinking and tool calls show, as the select lists them.
@@ -104,6 +117,8 @@ impl Row {
 pub enum FontRole {
     Ui,
     Mono,
+    /// Open files and diffs; unset follows `Mono`.
+    Editor,
 }
 
 fn setting(colors: Palette, title: &str, description: &str, control: impl IntoElement) -> Div {
@@ -137,7 +152,7 @@ fn group(colors: Palette, title: &str) -> Div {
     div()
         .pt_6()
         .pb_1()
-        .font_family(mono())
+        .mono_font()
         .text_size(px(crate::theme::mono_size()))
         .text_color(rgb(colors.muted))
         .border_b_1()
@@ -164,13 +179,79 @@ fn picker(colors: Palette, id: &'static str, family: SharedString, label: Shared
 }
 
 impl Workspace {
-    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs_open = true;
+    /// Open settings in a window of its own, or bring that window forward.
+    pub(super) fn open_prefs(&mut self, _: &OpenPreferences, _: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
-        self.prefs_search.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-            s.focus(window, cx);
+        if let Some(window) = self.prefs_window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            });
+            return;
+        }
+        if self.prefs_open {
+            // On its way.
+            return;
+        }
+        self.prefs_open = true;
+        // Opened once this update is over: the window draws the workspace
+        // straight away, and can't while it's being updated.
+        let workspace = cx.entity();
+        cx.defer(move |cx| {
+            let bounds = Bounds::centered(None, size(px(SIDEBAR + PAGE + 64.), px(680.)), cx);
+            let build = {
+                let workspace = workspace.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    window.set_window_title("Settings");
+                    crate::theme::sync(window, cx);
+                    window.observe_window_appearance(crate::theme::sync).detach();
+                    // The search box belongs to this window, made fresh with it.
+                    let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+                    workspace.update(cx, |s, cx| {
+                        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+                        s.prefs_search = search.clone();
+                        s.prefs_page_scroll.set_offset(point(px(0.), px(0.)));
+                    });
+                    search.update(cx, |s, cx| s.focus(window, cx));
+                    let view = cx.new(|_| PreferencesWindow { workspace: workspace.clone() });
+                    let (weak, here) = (workspace.downgrade(), window.window_handle());
+                    cx.observe_release(&view, move |_, cx| {
+                        let _ = weak.update(cx, |s, cx| s.prefs_closed(here, cx));
+                    })
+                    .detach();
+                    cx.new(|cx| Root::new(view, window, cx))
+                }
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitleBar::title_bar_options()),
+                window_min_size: Some(size(px(SIDEBAR + 420.), px(360.))),
+                is_minimizable: false,
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, build);
+            workspace.update(cx, |s, cx| {
+                match opened {
+                    Ok(handle) => s.prefs_window = Some(handle.into()),
+                    Err(e) => {
+                        eprintln!("couldn't open the settings window: {e}");
+                        s.prefs_open = false;
+                    }
+                }
+                cx.notify();
+            });
         });
+    }
+    /// The settings window has gone, closed by its button, ⌘ W or esc.
+    fn prefs_closed(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if self.prefs_window.is_some_and(|w| w != window) {
+            return;
+        }
+        self.prefs_open = false;
+        self.prefs_window = None;
+        if self.popup_window == Some(window) {
+            self.popup = None;
+            self.popup_window = None;
+        }
         cx.notify();
     }
     /// Show `section`'s page, leaving any search.
@@ -181,25 +262,25 @@ impl Workspace {
         cx.notify();
     }
     /// Open the settings file itself in a tab, for what has no control here.
-    fn edit_settings_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_settings_file(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = crate::settings::dir().map(|d| d.join("settings.json")) else { return };
         if !path.exists() {
             let _ = self.settings.save();
         }
-        self.close_prefs(window, cx);
         self.open(TabKind::File(path), cx);
-    }
-    fn close_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs_open = false;
-        self.popup = None;
-        self.composer.update(cx, |c, cx| c.focus(window, cx));
-        cx.notify();
+        // The tab is in the main window: bring that forward, settings staying open behind it.
+        if let Some(main) = self.main_window {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, window, _| window.activate_window());
+            });
+        }
     }
     /// Pick a font for `role`; `None` goes back to the default. Saved at once.
     fn set_font(&mut self, role: FontRole, family: Option<String>, cx: &mut Context<Self>) {
         match role {
             FontRole::Ui => self.settings.ui_font = family,
             FontRole::Mono => self.settings.mono_font = family,
+            FontRole::Editor => self.settings.editor_font = family,
         }
         let _ = self.settings.save();
         self.apply_typography(cx);
@@ -212,14 +293,49 @@ impl Workspace {
             self.settings.mono_font.as_deref(),
             self.settings.ui_font_size,
             self.settings.mono_font_size,
+            self.settings.mono_font_weight,
             cx,
         );
+        crate::theme::set_editor_font(self.settings.editor_font.as_deref(), self.settings.editor_font_size, cx);
+    }
+
+    fn set_mono_weight(&mut self, weight: u16, cx: &mut Context<Self>) {
+        self.settings.mono_font_weight = (weight != 400).then_some(weight);
+        let _ = self.settings.save();
+        self.apply_typography(cx);
+        cx.notify();
+    }
+
+    fn mono_weight_picker(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let current = self.settings.mono_font_weight.unwrap_or(400);
+        let label = MONO_WEIGHTS.iter().find(|(w, _)| *w == current).map_or("Regular", |(_, n)| *n);
+        self.popover_trigger(
+            "pref-mono-weight",
+            picker(colors, "pref-mono-weight-button", crate::theme::ui_font(), label.into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            move |_, weak, _| {
+                MONO_WEIGHTS
+                    .iter()
+                    .map(|&(weight, name)| {
+                        let weak = weak.clone();
+                        MenuEntry::Item(Item::new(name).checked(current == weight).on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.set_mono_weight(weight, cx));
+                        }))
+                    })
+                    .collect()
+            },
+            cx,
+        )
     }
 
     fn font_size(&self, role: FontRole) -> f32 {
         match role {
             FontRole::Ui => self.settings.ui_font_size.unwrap_or(crate::theme::UI_SIZE),
             FontRole::Mono => self.settings.mono_font_size.unwrap_or(crate::theme::MONO_SIZE),
+            FontRole::Editor => self.settings.editor_font_size.unwrap_or_else(|| self.font_size(FontRole::Mono)),
         }
     }
 
@@ -227,6 +343,7 @@ impl Workspace {
         match role {
             FontRole::Ui => self.settings.ui_font_size = size,
             FontRole::Mono => self.settings.mono_font_size = size,
+            FontRole::Editor => self.settings.editor_font_size = size,
         }
         let _ = self.settings.save();
         self.apply_typography(cx);
@@ -239,6 +356,7 @@ impl Workspace {
         let (minus, plus, min, max) = match role {
             FontRole::Ui => ("pref-ui-size-minus", "pref-ui-size-plus", 11., 16.),
             FontRole::Mono => ("pref-mono-size-minus", "pref-mono-size-plus", 10., 16.),
+            FontRole::Editor => ("pref-editor-size-minus", "pref-editor-size-plus", 10., 16.),
         };
         row()
             .w(px(CONTROL))
@@ -262,7 +380,7 @@ impl Workspace {
                     .rounded(px(5.))
                     .border_1()
                     .border_color(rgb(colors.border))
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::scaled_mono(12.)))
                     .child(format!("{size:.0} px")),
             )
@@ -281,6 +399,7 @@ impl Workspace {
         self.settings.mono_font = None;
         self.settings.ui_font_size = None;
         self.settings.mono_font_size = None;
+        self.settings.mono_font_weight = None;
         let _ = self.settings.save();
         self.apply_typography(cx);
         cx.notify();
@@ -477,6 +596,7 @@ impl Workspace {
         let current = match role {
             FontRole::Ui => self.settings.ui_font.clone(),
             FontRole::Mono => self.settings.mono_font.clone(),
+            FontRole::Editor => self.settings.editor_font.clone(),
         };
         let item = |label: String, family: Option<String>, preview: Option<String>| {
             let weak = weak.clone();
@@ -495,6 +615,7 @@ impl Workspace {
         let (default, default_family, suggested) = match role {
             FontRole::Ui => ("System default", SYSTEM_UI, SUGGESTED_UI),
             FontRole::Mono => ("Menlo (default)", DEFAULT_MONO, SUGGESTED_MONO),
+            FontRole::Editor => ("Same as code font", self.settings.mono_font.as_deref().unwrap_or(DEFAULT_MONO), SUGGESTED_MONO),
         };
         let mut out = vec![item(default.into(), None, Some(default_family.into()))];
         let installed: Vec<&str> = suggested.iter().copied().filter(|f| *f != default_family && names.iter().any(|n| n == f)).collect();
@@ -523,6 +644,12 @@ impl Workspace {
                 mono(),
                 self.settings.mono_font.clone().unwrap_or_else(|| DEFAULT_MONO.into()),
             ),
+            FontRole::Editor => (
+                "pref-editor-font",
+                "pref-editor-font-button",
+                crate::theme::editor_family(),
+                self.settings.editor_font.clone().unwrap_or_else(|| "Same as code font".into()),
+            ),
         };
         self.popover_trigger(
             anchor,
@@ -539,7 +666,7 @@ impl Workspace {
     fn font_preview(&self, colors: Palette) -> Div {
         let styles = syntax::cached("rust", SAMPLE);
         let code = syntax::lines(SAMPLE).into_iter().enumerate().map(|(n, line)| {
-            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).cloned().unwrap_or_default();
+            let marks = styles.as_ref().and_then(|s| s.line(colors.dark, n)).unwrap_or_default();
             div().whitespace_nowrap().child(StyledText::new(line).with_highlights(marks))
         });
         col()
@@ -565,7 +692,7 @@ impl Workspace {
                     .bg(rgb(colors.background))
                     .border_1()
                     .border_color(rgb(colors.row_border))
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .line_height(relative(1.5))
                     .text_color(rgb(colors.code))
@@ -582,6 +709,9 @@ impl Workspace {
             row(Appearance, "Fonts", "Code font", "Code blocks in replies, open files, diffs and paths.", self.font_picker(FontRole::Mono, cx).into_any_element()),
             row(Appearance, "Fonts", "Interface font size", "The base size for chat text, controls, menus, tabs and panels.", self.font_size_picker(FontRole::Ui, cx).into_any_element()),
             row(Appearance, "Fonts", "Code font size", "The base size for code, paths and chip-style inlays.", self.font_size_picker(FontRole::Mono, cx).into_any_element()),
+            row(Appearance, "Fonts", "Code font weight", "How heavy code, paths and chip-style inlays are drawn. Families without the weight use their nearest one.", self.mono_weight_picker(cx).into_any_element()),
+            row(Editor, "Font", "Editor font", "Open files and diffs. Follows the code font until you pick one.", self.font_picker(FontRole::Editor, cx).into_any_element()),
+            row(Editor, "Font", "Editor font size", "The size of open files and diffs. Follows the code font size until you change it.", self.font_size_picker(FontRole::Editor, cx).into_any_element()),
             row(Editor, "Code", "Tab width", "How many columns a tab character spans in open files, diffs and code blocks.", self.tab_width_picker(cx).into_any_element()),
             row(Editor, "Code", "Indent guides", "Faint vertical lines at each indent level in open files and diffs.", self.indent_guides_switch(cx).into_any_element()),
             row(
@@ -693,7 +823,7 @@ Add a body after a blank line only when the subject can't carry the why, as bull
             }
             let _ = std::fs::write(&path, template);
         }
-        self.close_prefs(window, cx);
+        let _ = window;
         self.open(TabKind::File(path), cx);
     }
 
@@ -742,9 +872,12 @@ Add a body after a blank line only when the subject can't carry the why, as bull
             .border_r_1()
             .border_color(rgb(colors.border))
             .child(
-                div().p_3().child(
+                // A flex row the input grows across: its own full width is a
+                // percentage, which doesn't resolve against this column.
+                row().p_3().child(
                     gpui_component::input::Input::new(&self.prefs_search)
                         .small()
+                        .flex_1()
                         .prefix(icon(IconName::Search).text_color(rgb(colors.muted)))
                         .cleanable(true),
                 ),
@@ -765,7 +898,8 @@ Add a body after a blank line only when the subject can't carry the why, as bull
             )
     }
 
-    pub(super) fn preferences_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The sidebar and the page, filling the settings window.
+    fn preferences_view(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let query = self.prefs_search.read(cx).value().trim().to_lowercase();
         let searching = !query.is_empty();
@@ -801,7 +935,8 @@ Add a body after a blank line only when the subject can't carry the why, as bull
                 let customised = self.settings.ui_font.is_some()
                     || self.settings.mono_font.is_some()
                     || self.settings.ui_font_size.is_some()
-                    || self.settings.mono_font_size.is_some();
+                    || self.settings.mono_font_size.is_some()
+                    || self.settings.mono_font_weight.is_some();
                 page = page.child(self.font_preview(colors)).child(row().pt_4().child(div().flex_1()).when(customised, |s| {
                     s.child(
                         Button::new("reset-fonts")
@@ -831,14 +966,6 @@ Add a body after a blank line only when the subject can't carry the why, as bull
                             .outline()
                             .small()
                             .on_click(cx.listener(|s, _, w, cx| s.edit_settings_file(w, cx))),
-                    )
-                    .child(
-                        Button::new("close-prefs")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .small()
-                            .tooltip("Close · esc")
-                            .on_click(cx.listener(|s, _, w, cx| s.close_prefs(w, cx))),
                     ),
             )
             .child(
@@ -852,40 +979,60 @@ Add a body after a blank line only when the subject can't carry the why, as bull
                     .pb(px(32.))
                     .child(page),
             );
-        div()
-            .id("prefs-scrim")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(colors.scrim))
-            .track_focus(&self.prefs_focus)
-            .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+        row().size_full().min_h_0().child(self.prefs_sidebar(searching, cx)).child(main)
+    }
+}
+
+/// The settings window: a frame around the workspace's settings, redrawn
+/// whenever the workspace changes.
+pub struct PreferencesWindow {
+    workspace: Entity<Workspace>,
+}
+
+impl Render for PreferencesWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let here = window.window_handle();
+        let (body, overlays, focus) =
+            self.workspace.update(cx, |s, cx| (s.preferences_view(cx), s.window_overlays(here, cx), s.prefs_focus.clone()));
+        if window.focused(cx).is_none() {
+            focus.focus(window);
+        }
+        let close = |window: &mut Window, cx: &mut App| {
+            let here = window.window_handle();
+            cx.defer(move |cx| {
+                let _ = here.update(cx, |_, window, _| window.remove_window());
+            });
+        };
+        col()
+            .relative()
+            .size_full()
+            .bg(rgb(colors.background))
+            .text_color(rgb(colors.text))
+            .font_family(crate::theme::ui_font())
+            .text_size(px(crate::theme::ui_size()))
+            .track_focus(&focus)
+            .on_action(move |_: &CloseTab, window, cx| close(window, cx))
+            // ⌘ , again: already here.
+            .on_action(|_: &OpenPreferences, _, _| {})
+            .on_key_down(move |e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    s.close_prefs(w, cx);
+                    close(window, cx);
                 }
-            }))
-            // A click outside the dialog closes it.
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_prefs(w, cx)))
+            })
             .child(
-                row()
-                    .w(px(SIDEBAR + PAGE + 64.))
-                    .max_w(relative(0.94))
-                    .h(px(640.))
-                    .max_h(relative(0.92))
-                    .bg(rgb(colors.background))
-                    .border_1()
-                    .border_color(rgb(colors.border))
-                    .rounded(px(12.))
-                    .shadow_xl()
-                    .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.prefs_sidebar(searching, cx))
-                    .child(main),
+                TitleBar::new().bg(rgb(colors.chrome)).border_b_1().border_color(rgb(colors.border)).child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .pr(px(80.))
+                        .text_size(px(crate::theme::scaled_ui(13.)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Settings"),
+                ),
             )
-            .into_any_element()
+            .child(div().flex_1().min_h_0().child(body))
+            .children(overlays)
     }
 }

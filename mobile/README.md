@@ -15,7 +15,11 @@ model or effort; raising what an agent may do stays on the Mac.
 ## Build
 
 1. `./scripts/build-bridge.sh` builds the Rust iroh client (`bridge/`) into
-   `ChatBridge.xcframework`. Run it again whenever `bridge/` changes.
+   `ChatBridge.xcframework`. Run it again whenever `bridge/` changes; Xcode doesn't
+   run it. The project's "Check ChatBridge header" build phase stops the build with
+   an error when the xcframework is missing or its header differs from
+   `bridge/include/chat_bridge.h`, and warns when `bridge/src/lib.rs` is newer than
+   the xcframework.
 2. Open `Chat.xcodeproj`, pick your team under Signing (and a bundle id of your own),
    then run on a device or simulator.
 
@@ -39,9 +43,14 @@ folder's `remote.json` instead. The phone keeps its key and the Mac in its Keych
 
 - `Chat/`: the SwiftUI app.
 - `bridge/`: the iroh client behind a small C ABI (`bridge/include/chat_bridge.h`).
+  The header is generated: `bridge/build.rs` runs cbindgen (configured in
+  `bridge/cbindgen.toml`) on every `cargo build`, so don't edit it by hand. Change
+  `src/lib.rs` (the `extern "C"` functions, the `EVENT_*` constants, which become
+  `CHAT_EVENT_*`) and commit the regenerated header with it. `build-bridge.sh` says
+  loudly when the header changed; `build-bridge.sh --check` fails instead, for CI.
   `cargo run --example probe -- <mac-id> [secret]` dials a Mac from the terminal.
 - `design.html`: the screens as designed.
-- The Mac side is `src/remote.rs` (transport) and `src/workspace/remote.rs`
+- The Mac side is `crates/core/src/remote.rs` (transport) and `src/workspace/remote.rs`
   (who's let in, what they see, the devices popover).
 
 ## Trying it without a camera

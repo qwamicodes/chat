@@ -117,6 +117,7 @@ impl Workspace {
             self.select_project(self.projects.len() - 1, cx);
             self.save_projects();
             self.refresh_git(cx);
+            self.find_own_repo(cx);
         }
         self.composer.update(cx, |c, cx| c.focus(window, cx));
         cx.notify();

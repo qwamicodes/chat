@@ -173,7 +173,7 @@ fn ref_colors(colors: Palette, kind: RefKind) -> (u32, u32) {
     }
 }
 
-fn short(sha: &str) -> String {
+pub(super) fn short(sha: &str) -> String {
     sha.chars().take(7).collect()
 }
 
@@ -191,7 +191,7 @@ fn status_mark(colors: Palette, status: u8) -> Div {
         b'T' => ("T", colors.amber),
         _ => ("M", colors.amber),
     };
-    div().w(px(12.)).flex_shrink_0().font_family(mono()).text_size(px(crate::theme::scaled_ui(11.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(letter)
+    div().w(px(12.)).flex_shrink_0().mono_font().text_size(px(crate::theme::scaled_ui(11.))).font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(letter)
 }
 
 impl Workspace {
@@ -447,6 +447,18 @@ impl Workspace {
         let Some(history) = self.histories.get_mut(root) else { return };
         history.file = Some(path.clone());
         cx.notify();
+        self.read_commit_diff(root, sha, path, cx);
+    }
+
+    /// Open a commit's change to one file in a tab of its own.
+    pub(super) fn open_commit_diff(&mut self, root: PathBuf, sha: String, path: PathBuf, cx: &mut Context<Self>) {
+        self.read_commit_diff(&root, &sha, path.clone(), cx);
+        self.open(TabKind::CommitDiff(root, sha, path), cx);
+    }
+
+    /// Read a commit's change to one file, unless it's been read.
+    fn read_commit_diff(&mut self, root: &Path, sha: &str, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(history) = self.histories.get_mut(root) else { return };
         let key = (sha.to_owned(), path.clone());
         if history.diffs.contains_key(&key) {
             return;
@@ -655,7 +667,7 @@ impl Workspace {
                                     .child(s.avatar(&c.author, &c.email, 16., cx))
                                     .child(div().min_w_0().truncate().text_color(rgb(colors.muted)).child(c.author.clone())),
                             )
-                            .child(div().w(px(76.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).font_family(mono()).text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.muted)).child(short(&c.sha)))
+                            .child(div().w(px(76.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).mono_font().text_size(px(crate::theme::scaled_ui(11.5))).text_color(rgb(colors.muted)).child(short(&c.sha)))
                             .child(div().w(px(100.)).flex_shrink_0().px_2().when(dim, |s| s.opacity(0.3)).truncate().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child(super::panes::ago(now - c.time)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 let again = s.histories.get(&root).is_some_and(|h| h.selected.as_ref() == Some(&sha));
@@ -684,7 +696,7 @@ impl Workspace {
             .bg(rgb(colors.chrome))
             .border_1()
             .border_color(rgb(colors.border))
-            .font_family(mono())
+            .mono_font()
             .text_size(px(crate::theme::scaled_ui(11.)))
             .text_color(rgb(colors.muted))
             .cursor_pointer()
@@ -741,7 +753,7 @@ impl Workspace {
                             let (root, p) = (root.to_path_buf(), p.clone());
                             div()
                                 .id(SharedString::from(format!("parent-{p}")))
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_ui(11.5)))
                                 .text_color(rgb(colors.blue))
                                 .cursor_pointer()
@@ -847,18 +859,9 @@ impl Workspace {
             return empty(colors, Glyph::FileDiff, "No file picked", "Pick a file to see its change.").into_any_element();
         };
         let key = SharedString::from(format!("commit-diff-{}-{}", info.sha, file.path.display()));
-        let source = LineSource::Commit(root.to_path_buf(), info.sha.clone(), file.path.clone());
-        let body = match history.diffs.get(&(info.sha.clone(), file.path.clone())) {
-            Some(Ok(git::Diff::Text { old, new })) => self.diff_pane(key, source, old, new, window, cx),
-            Some(Ok(git::Diff::Image { old, new })) => super::media::image_diff(colors, old.as_ref(), new.as_ref(), self.settings.image_diff_stacked),
-            Some(Ok(git::Diff::Binary)) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
-            Some(Ok(git::Diff::Large)) => empty(colors, Glyph::FileDiff, "Large file", "This file is too large to diff here.").into_any_element(),
-            Some(Err(error)) => empty(colors, Glyph::FileDiff, "No diff", error.clone()).into_any_element(),
-            None => label(colors, "Loading diff…").p_3().into_any_element(),
-        };
+        let body = self.commit_diff_body(key, root, &info.sha, &file.path, window, cx);
         let shown = file.path.to_string_lossy().into_owned();
-        let path = root.join(&file.path);
-        let exists = path.exists();
+        let (at, sha, rel) = (root.to_path_buf(), info.sha.clone(), file.path.clone());
         col()
             .size_full()
             .child(pane_header(
@@ -869,10 +872,78 @@ impl Workspace {
                     .gap_2()
                     .font_family(crate::theme::ui_font())
                     .when_some(file.stat, |s, (a, d)| s.child(stat(colors, a, d)))
-                    .when(exists, |s| {
-                        s.child(Button::new("commit-open-file").ghost().xsmall().label("Open file").on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(path.clone()), cx))))
-                    }),
+                    .child(
+                        Button::new("commit-open-diff")
+                            .ghost()
+                            .xsmall()
+                            .label("Open diff")
+                            .tooltip("Open this change in its own tab")
+                            .on_click(cx.listener(move |s, _, _, cx| s.open_commit_diff(at.clone(), sha.clone(), rel.clone(), cx))),
+                    )
+                    .children(self.commit_open_file(root, &file.path, cx)),
             ))
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// A commit's change to one file, as a diff pane or why there's none.
+    fn commit_diff_body(&self, key: SharedString, root: &Path, sha: &str, path: &Path, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let source = LineSource::Commit(root.to_path_buf(), sha.to_owned(), path.to_path_buf());
+        match self.histories.get(root).and_then(|h| h.diffs.get(&(sha.to_owned(), path.to_path_buf()))) {
+            Some(Ok(git::Diff::Text { old, new })) => self.diff_pane(key, source, old, new, window, cx),
+            Some(Ok(git::Diff::Image { old, new })) => super::media::image_diff(colors, old.as_ref(), new.as_ref(), self.settings.image_diff_stacked),
+            Some(Ok(git::Diff::Binary | git::Diff::Conflict { .. })) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
+            Some(Ok(git::Diff::Large)) => empty(colors, Glyph::FileDiff, "Large file", "This file is too large to diff here.").into_any_element(),
+            Some(Err(error)) => empty(colors, Glyph::FileDiff, "No diff", error.clone()).into_any_element(),
+            None => label(colors, "Loading diff…").p_3().into_any_element(),
+        }
+    }
+
+    /// "Open file" for a commit's file, while it's still in the working tree.
+    fn commit_open_file(&self, root: &Path, path: &Path, cx: &mut Context<Self>) -> Option<Button> {
+        let path = root.join(path);
+        path.exists().then(|| Button::new("commit-open-file").ghost().xsmall().label("Open file").on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::File(path.clone()), cx))))
+    }
+
+    /// The tab a commit's change to one file opens in.
+    pub(super) fn commit_diff_view(&self, root: &Path, sha: &str, path: &Path, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let detail = self.histories.get(root).and_then(|h| h.details.get(sha)).and_then(|d| d.as_ref().ok());
+        let stat_of = detail.and_then(|d| d.files.iter().find(|f| f.path == path)).and_then(|f| f.stat);
+        let subject = detail.map(|d| d.subject().to_owned()).unwrap_or_default();
+        let key = SharedString::from(format!("commit-tab-diff-{sha}-{}", path.display()));
+        let body = self.commit_diff_body(key, root, sha, path, window, cx);
+        let (at, commit) = (root.to_path_buf(), sha.to_owned());
+        col()
+            .size_full()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        div()
+                            .id("commit-diff-sha")
+                            .debug_selector(|| "commit-diff-sha".into())
+                            .flex_shrink_0()
+                            .mono_font()
+                            .text_size(px(crate::theme::scaled_ui(11.5)))
+                            .text_color(rgb(colors.blue))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .child(short(sha))
+                            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Show in the commit graph").build(w, cx))
+                            .on_click(cx.listener(move |s, _, _, cx| s.show_commit(at.clone(), commit.clone(), cx))),
+                    )
+                    .child(label(colors, subject).min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap())
+                    .when_some(stat_of, |s, (a, d)| s.child(stat(colors, a, d)))
+                    .child(div().flex_1())
+                    .children(self.commit_open_file(root, path, cx)),
+            )
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -956,7 +1027,7 @@ impl Workspace {
             let hash = div()
                 .id("blame-card-sha")
                 .debug_selector(|| "blame-card-sha".into())
-                .font_family(mono())
+                .mono_font()
                 .text_size(px(crate::theme::scaled_ui(12.)))
                 .text_color(rgb(colors.blue))
                 .child(short(&commit.sha))

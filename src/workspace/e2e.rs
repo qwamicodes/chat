@@ -3,7 +3,7 @@
 //! with tabs, a non-ASCII name and an uncommitted change. Runs only where
 //! rust-analyzer is installed.
 // Not `super::*`: gpui's own `test` attribute would shadow the built-in one.
-use super::panes::{LineKind, LineSource, diff_lines};
+use super::panes::{LineKind, LineSource};
 use super::{TabKind, Workspace, lsp};
 use gpui::{AppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 use std::{
@@ -71,6 +71,7 @@ fn boot<'a>(cx: &'a mut TestAppContext, config: &Path) -> Driver<'a> {
         gpui_component::init(cx);
         crate::theme::init(cx);
         cx.bind_keys(crate::key_bindings());
+        super::init_terminal_keys(cx);
     });
     let slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::default();
     let made = slot.clone();
@@ -144,12 +145,13 @@ impl Driver<'_> {
         });
         if let Some(at) = in_editor {
             let at = at.unwrap_or_else(|| panic!("row {row} isn't in view"));
-            let (glyph, line) = self.cx.update(|window, _| (super::panes::glyph_width(window), window.line_height()));
-            return point(at.x + glyph * 0.5, at.y + line / 2.);
+            let (glyph, line) = self.cx.update(|window, _| (super::panes::editor_glyph_width(window), px(crate::theme::editor_line_height())));
+            // Left of the middle: a click dead on it goes to whichever side rounding picks.
+            return point(at.x + glyph * 0.4, at.y + line / 2.);
         }
         let key: &'static str = Box::leak(format!("code:{row}").into_boxed_str());
         let bounds = self.cx.debug_bounds(key).unwrap_or_else(|| panic!("row {row} isn't drawn"));
-        let glyph = self.cx.update(|window, _| super::panes::glyph_width(window));
+        let glyph = self.cx.update(|window, _| super::panes::editor_glyph_width(window));
         point(bounds.left() + glyph * (col as f32 + 0.5), bounds.center().y)
     }
 
@@ -191,8 +193,7 @@ impl Driver<'_> {
         let source = source.clone();
         let needle = needle.to_string();
         self.read(move |s| {
-            let (old, new) = s.diff_sides(&source).expect("diff loaded");
-            diff_lines(&old, &new).iter().position(|l| l.kind == kind && l.text.contains(&needle)).expect("row in diff")
+            s.diff_rows(&source).expect("diff loaded").lines.iter().position(|l| l.kind == kind && l.text.contains(&needle)).expect("row in diff")
         })
     }
 }
@@ -732,6 +733,38 @@ fn scrolls_the_terminal_with_its_bar(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// ⌘ F over a terminal finds in its output, not in the thread; ↵ steps
+/// through the matches and esc puts focus back in the shell.
+#[gpui::test]
+fn finds_in_the_terminal(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let cwd = project.clone();
+    d.act(move |s, cx| s.open(TabKind::Terminal(cwd), cx));
+    let term = d.read(|s| match s.terminals.values().next() {
+        Some(Ok(t)) => t.clone(),
+        _ => panic!("no terminal"),
+    });
+    d.cx.update(|_, cx| term.update(cx, |t, cx| t.type_text("printf 'needle\\nhay\\nneedle\\n'\n", cx)));
+    d.settle();
+    d.keys("cmd-f");
+    d.settle();
+    assert!(!d.read(|s| s.thread_find_open), "⌘ F in the terminal opened the thread's find");
+    assert!(d.cx.update(|_, cx| term.read(cx).find_state().is_some()), "the terminal's find didn't open");
+    d.keys("n e e d l e");
+    // The command line echoes it too: wait for the output's two.
+    d.wait("matches", 30, |d| d.cx.update(|_, cx| term.read(cx).find_state().is_some_and(|(_, n)| n >= 3)));
+    let at = d.cx.update(|_, cx| term.read(cx).find_state()).unwrap().0;
+    d.keys("enter");
+    d.settle();
+    assert_ne!(d.cx.update(|_, cx| term.read(cx).find_state()).unwrap().0, at, "↵ stepped to another match");
+    d.keys("escape");
+    d.settle();
+    assert!(d.cx.update(|_, cx| term.read(cx).find_state().is_none()), "esc closed it");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// Each folder of a project gets its own terminal tab, and closing one leaves
 /// the other's shell running.
 #[gpui::test]
@@ -1017,11 +1050,22 @@ fn decorates_the_editor(cx: &mut TestAppContext) {
     d.settle();
     let rows = d.read(|s| s.line_selection.as_ref().map(|l| l.rows()));
     assert_eq!(rows, Some(2..=3));
+    // ⌘ L opens a box to comment on them; ↵ puts the comment in the draft.
     d.keys("cmd-l");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_some()), "a comment box opens");
+    assert!(d.cx.debug_bounds("comment-box").is_some(), "and is drawn");
+    d.cx.simulate_input("Name this");
+    d.keys("enter");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "added, the box goes");
     let composer = d.read(|s| s.composer.clone());
-    let mentions = d.cx.update(|_, cx| composer.read(cx).chips().len());
-    assert_eq!(mentions, 1, "the lines went to the composer");
-    assert_eq!(d.active(), TabKind::Chat);
+    let chips = d.cx.update(|_, cx| composer.read(cx).chips().to_vec());
+    assert_eq!(chips.len(), 1, "the lines went to the composer");
+    assert!(chips[0].sent.trim_end().ends_with("Name this"), "with the comment after them: {:?}", chips[0].sent);
+    let comment = super::mentions::Comment::from_reference(&chips[0].reference).expect("the chip keeps the comment");
+    assert_eq!(comment.text, "Name this");
+    assert!(matches!(d.active(), TabKind::File(_)), "the file stays showing");
 
     // Typing moves the marks along with the text.
     let opened = main_rs.clone();
@@ -1092,6 +1136,17 @@ fn blame_leads_to_the_commit_graph(cx: &mut TestAppContext) {
     let source = LineSource::Commit(project.clone(), head.clone(), file);
     let (old, new) = d.read(|s| s.diff_sides(&source).expect("text"));
     assert!(old.is_empty() && !new.is_empty());
+    // "Open diff" puts the file's change in a tab of its own.
+    let file = d.read(|s| s.histories[&project].file.clone().unwrap());
+    let (root, sha, opened) = (project.clone(), head.clone(), file.clone());
+    d.act(move |s, cx| s.open_commit_diff(root, sha, opened, cx));
+    assert_eq!(d.active(), TabKind::CommitDiff(project.clone(), head.clone(), file));
+    assert!(d.cx.debug_bounds("commit-diff-sha").is_some(), "the tab names its commit");
+    // Its hash leads back to the graph.
+    let sha = d.cx.debug_bounds("commit-diff-sha").unwrap();
+    d.cx.simulate_click(sha.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.active(), TabKind::Commits(project.clone()));
     // A second click on the listed commit closes its detail.
     let row = d.cx.debug_bounds("commit-row:0").unwrap();
     d.cx.simulate_click(row.center(), Modifiers::none());
@@ -1156,6 +1211,46 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     d.keys("cmd-v");
     let value = d.cx.update(|_, cx| ws.read(cx).composer.read(cx).value().to_string());
     assert_eq!(value, "hi there");
+
+    // A right-click on the selected text opens the edit menu and keeps the selection.
+    d.keys("cmd-a");
+    let at = d.cx.debug_bounds("composer-text").expect("the composer is drawn").center();
+    d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+    d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.popup_anchor), Some("composer-menu"));
+    assert!(d.cx.update(|_, cx| ws.read(cx).composer.read(cx).has_selection()), "the selection stays for the menu");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// The commit message field takes a click and the typing after it, with the
+/// chat showing as with any other tab.
+#[gpui::test]
+fn commit_field_takes_typing_beside_the_chat(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the repository's state", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    assert_eq!(d.active(), TabKind::Chat);
+    let ws = d.ws.clone();
+    let field = d.cx.debug_bounds("commit-field").expect("the commit field is drawn");
+    d.cx.simulate_mouse_down(field.center(), MouseButton::Left, Modifiers::none());
+    d.cx.simulate_mouse_up(field.center(), MouseButton::Left, Modifiers::none());
+    d.settle();
+    let focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(ws.read(cx).commit_message.read(cx), cx).is_focused(window));
+    assert!(focused, "a click puts the caret in the commit field");
+    d.keys("f i x");
+    let (commit, composer) = d.cx.update(|_, cx| {
+        let s = ws.read(cx);
+        (s.commit_message.read(cx).value().to_string(), s.composer.read(cx).value().to_string())
+    });
+    assert_eq!((commit.as_str(), composer.as_str()), ("fix", ""), "typing goes to the commit message");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1179,7 +1274,7 @@ fn composer_chips_edit_as_one_piece(cx: &mut TestAppContext) {
         (c.value().replace(super::composer::doc::OBJ, "#"), c.chips().len())
     });
     assert_eq!(state(&mut d), ("see # now".to_string(), 1));
-    let sent = d.cx.update(|_, cx| super::chat::replace_file_mentions(&composer.read(cx).content().trimmed(), super::chat::Mentions::Paths));
+    let sent = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content().trimmed(), super::composer_view::Mentions::Paths));
     assert_eq!(sent, "see @src/main.rs now");
 
     // Four steps back from the end land just after the chip; one more passes it.
@@ -1316,6 +1411,159 @@ fn selects_text_in_code_panes(cx: &mut TestAppContext) {
     assert_eq!(selected(&mut d).as_deref(), Some("\tlet again = util::twice(total);"));
 }
 
+/// A long diff draws only the rows in view, wherever it's scrolled to, and
+/// gets its colours without anyone waiting on them.
+#[gpui::test]
+fn long_diffs_draw_only_what_shows(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let long = project.join("src/long.rs");
+    std::fs::write(&long, (0..3000).map(|n| format!("pub fn f{n}() -> usize {{ {n} }}\n")).collect::<String>()).unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let diff = LineSource::GitDiff(long.clone(), false);
+    let opened = long.clone();
+    d.wait("the new file in Git's status", 30, |d| {
+        let opened = opened.clone();
+        d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+        d.read(|s| s.diff_sides(&diff).is_some())
+    });
+    d.wait("the diff's colours", 30, |d| d.read(|s| s.diff_coloured(&diff)));
+    assert_eq!(d.read(|s| s.diff_rows(&diff).map(|rows| (rows.lines.len(), rows.adds, rows.dels))), Some((3001, 3000, 0)));
+    let drawn = |d: &mut Driver, row: usize| d.cx.debug_bounds(Box::leak(format!("code:{row}").into_boxed_str())).is_some();
+    assert!(drawn(&mut d, 1) && !drawn(&mut d, 1500) && !drawn(&mut d, 3000), "only the top shows at first");
+
+    // Scrolled to the end, the last rows are the ones drawn, where they belong.
+    let at = d.point(5, 4);
+    d.cx.simulate_mouse_move(at, None, Modifiers::none());
+    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1e6))), ..Default::default() });
+    d.settle();
+    // (Rows drawn on an earlier frame stay known to the test window, so only
+    // rows never drawn can be told apart.)
+    assert!(drawn(&mut d, 3000) && !drawn(&mut d, 1500), "the end shows once scrolled there");
+    let last = d.cx.debug_bounds("code:3000").unwrap();
+    let window = d.cx.update(|window, _| window.viewport_size());
+    assert!(last.bottom() <= window.height && last.top() > px(0.), "the last row sits in the window: {last:?}");
+    // And part of the way back, rows from the middle.
+    d.cx.simulate_event(gpui::ScrollWheelEvent { position: at, delta: gpui::ScrollDelta::Pixels(point(px(0.), px(30000.))), ..Default::default() });
+    d.settle();
+    assert!((1400..1700).any(|row| drawn(&mut d, row)) && !drawn(&mut d, 700) && !drawn(&mut d, 2300), "the middle shows, and nothing far from it");
+}
+
+/// A change tab follows its file when the whole change is staged, and back
+/// when it is unstaged, rather than going stale on the side it left.
+#[gpui::test]
+fn change_tabs_follow_staging(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let main_rs = project.join("src/main.rs");
+    let mut d = boot(cx, &config);
+    d.settle();
+    let opened = main_rs.clone();
+    d.wait("the unstaged change", 30, |d| {
+        let opened = opened.clone();
+        d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+        d.read(|s| s.diff_sides(&LineSource::GitDiff(main_rs.clone(), false)).is_some())
+    });
+    let tabs = d.read(|s| s.tabs.len());
+
+    for staged in [true, false] {
+        if staged {
+            sh(&project, &["git", "add", "src/main.rs"]);
+        } else {
+            sh(&project, &["git", "reset", "-q", "src/main.rs"]);
+        }
+        d.act(|s, cx| {
+            s.git_diffs.clear();
+            s.refresh_git(cx);
+        });
+        let side = TabKind::GitDiff(main_rs.clone(), staged);
+        d.wait("the tab to follow the change", 30, |d| d.active() == side);
+        assert_eq!(d.read(|s| s.tabs.len()), tabs, "the same tab, not another");
+        let source = LineSource::GitDiff(main_rs.clone(), staged);
+        d.wait("the diff on its new side", 30, |d| d.read(|s| s.diff_sides(&source).is_some()));
+        assert_eq!(d.read(|s| s.stale(&side)), None);
+    }
+}
+
+/// The push button turns to what the branch needs, and a pull that stops on
+/// a conflict is settled from the Changes page: a side picked for it, the
+/// file marked resolved, the merge continued, and the result pushed.
+#[gpui::test]
+fn syncs_and_settles_conflicts(cx: &mut TestAppContext) {
+    use crate::git::{ConflictPiece, Diff, InProgress, Operation, Take};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let base = project.parent().unwrap().to_path_buf();
+    let git = |dir: &Path, args: &[&str]| {
+        let mut all = vec!["git", "-c", "user.name=t", "-c", "user.email=t@t"];
+        all.extend(args);
+        sh(dir, &all)
+    };
+    // A remote the project pushed to, which someone else has since pushed a
+    // change to the line the project changes too.
+    let (remote, other) = (base.join("remote.git"), base.join("other"));
+    git(&base, &["init", "-q", "--bare", "remote.git"]);
+    git(&project, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&project, &["config", "pull.rebase", "false"]);
+    git(&project, &["push", "-q", "-u", "origin", "HEAD"]);
+    git(&base, &["clone", "-q", remote.to_str().unwrap(), "other"]);
+    std::fs::write(other.join("src/util.rs"), UTIL.replace("x * 2", "x + x")).unwrap();
+    git(&other, &["commit", "-qam", "theirs"]);
+    git(&other, &["push", "-q"]);
+    let util = project.join("src/util.rs");
+    std::fs::write(&util, UTIL.replace("x * 2", "2 * x")).unwrap();
+    git(&project, &["commit", "-qm", "mine", "src/util.rs"]);
+
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.window_active = true;
+        s.refresh_git(cx);
+    });
+    let press = |d: &mut Driver, what: &'static str| {
+        let at = d.cx.debug_bounds(what).unwrap_or_else(|| panic!("{what} is drawn")).center();
+        d.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        d.settle();
+    };
+    let git_is = |d: &mut Driver, f: &dyn Fn(&crate::git::Snapshot) -> bool| d.read(|s| !s.git_busy && s.git_snapshot().is_some_and(f));
+    // Nobody asked for a fetch: the button learns of their commit by itself, and offers to sync.
+    d.wait("a fetch to find their commit", 30, |d| git_is(d, &|g| (g.ahead, g.behind) == (1, 1)));
+    press(&mut d, "git-sync");
+    d.wait("the pull to stop on the conflict", 30, |d| git_is(d, &|g| g.state == Some(InProgress::Merge) && g.conflicts() == 1));
+    assert!(d.read(|s| s.toast.is_some() && s.side == super::Side::Changes));
+
+    // The conflicted file opens as its conflicts, each with both sides.
+    let opened = util.clone();
+    d.act(move |s, cx| s.open(TabKind::GitDiff(opened, false), cx));
+    let key = (util.clone(), false);
+    d.wait("the conflict", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(_) })))));
+    let block = d.read(|s| {
+        let Some(Ok(Diff::Conflict { text: Some(text) })) = s.git_diffs.get(&key) else { unreachable!() };
+        crate::git::conflict_pieces(text).into_iter().find_map(|p| if let ConflictPiece::Block(b) = p { Some(b) } else { None }).unwrap()
+    });
+    assert_eq!((block.current.trim(), block.incoming.trim()), ("2 * x", "x + x"));
+    let file = util.clone();
+    d.act(move |s, cx| s.settle_conflict(file, 0, block, Take::Incoming, cx));
+    d.wait("their side to be written", 30, |_| std::fs::read_to_string(&util).unwrap() == UTIL.replace("x * 2", "x + x"));
+    d.wait("the view to follow", 30, |d| d.read(|s| matches!(s.git_diffs.get(&key), Some(Ok(Diff::Conflict { text: Some(t) })) if !t.contains("<<<<<<<"))));
+    d.wait("git to be free", 30, |d| git_is(d, &|_| true));
+    let file = util.clone();
+    d.act(move |s, cx| s.settle_file(&file, None, cx));
+    d.wait("the file to be resolved", 30, |d| git_is(d, &|g| g.conflicts() == 0 && g.state == Some(InProgress::Merge)));
+    d.act(|s, cx| s.git_operation(Operation::Continue(InProgress::Merge), cx));
+    d.wait("the merge to finish", 30, |d| git_is(d, &|g| g.state.is_none() && (g.ahead, g.behind) == (2, 0)));
+    // With nothing left to pull, the same button pushes. The toast floats over it until it goes.
+    d.act(|s, cx| s.dismiss_toast(cx));
+    press(&mut d, "git-sync");
+    d.wait("the push", 30, |d| git_is(d, &|g| (g.ahead, g.behind) == (0, 0)));
+    assert!(d.read(|s| s.git_errors.len() == 1), "only the stopped pull left output behind");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The agent's questions show as a card: a choice is picked, the "Other" box
 /// takes typing, and Submit sends both back, after which the card shows them.
 #[gpui::test]
@@ -1431,6 +1679,94 @@ fn answers_the_agents_questions_from_the_keyboard(cx: &mut TestAppContext) {
 
 /// ⌘ F finds text in the thread showing, even from the composer: matches are
 /// counted, ↵ and ⇧ ↵ step through them (wrapping), and esc puts the bar away.
+/// Text picked in the transcript is commented on in a box where it was
+/// picked: an empty box goes on a click elsewhere, a written one stays, and
+/// ↵ puts the comment in the draft as a chip. The part stays marked, and
+/// still is once the message has gone.
+#[gpui::test]
+fn comments_on_the_transcript(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Make him look".into(), at: None }));
+        thread.blocks.push(Block::Text("Stuart turns to the message on its usual spring.".into()));
+    });
+    d.settle();
+    // Where words are, found with the find bar.
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    let mut at = |d: &mut Driver, word: &str| {
+        d.keys("cmd-f");
+        d.keys("cmd-a backspace");
+        d.keys(&word.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" "));
+        let found = d.read(|s| {
+            let selection = s.selection.borrow();
+            let current = selection.find.as_ref().and_then(|f| f.current).unwrap();
+            let (at, line) = selection.position(current).unwrap();
+            at + point(px(1.), line / 2.)
+        });
+        d.keys("escape");
+        found
+    };
+    let (from, to) = (at(&mut d, "turns"), at(&mut d, "spring"));
+    let pick = |d: &mut Driver| {
+        d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        d.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        d.settle();
+        assert!(d.read(|s| s.selection.borrow().text().is_some_and(|t| t.starts_with("turns"))), "text is picked");
+    };
+    let marks = |d: &mut Driver| d.read(|s| s.selection.borrow().quotes.iter().map(|q| q.flag).collect::<Vec<_>>());
+
+    pick(&mut d);
+    d.keys("cmd-l");
+    d.settle();
+    assert!(d.cx.debug_bounds("comment-box").is_some(), "the box opens");
+    assert_eq!(marks(&mut d), [false], "what's commented on stays lit, unflagged, while it's written");
+    // Empty, a click elsewhere lets it go.
+    let elsewhere = d.cx.debug_bounds("chat").unwrap().origin + point(px(30.), px(10.));
+    d.cx.simulate_click(elsewhere, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "an empty box goes on a click away");
+    assert!(marks(&mut d).is_empty());
+
+    pick(&mut d);
+    d.keys("cmd-l");
+    d.settle();
+    d.cx.simulate_input("Faster");
+    d.cx.simulate_click(elsewhere, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.comment.is_some()), "a written box stays");
+    // Back in it, ↵ adds it.
+    let field = d.cx.debug_bounds("comment-box").expect("still drawn");
+    d.cx.simulate_click(field.center(), Modifiers::none());
+    d.keys("enter");
+    d.settle();
+    assert!(d.read(|s| s.comment.is_none()), "↵ adds it");
+    let chips = d.cx.update(|_, cx| composer.read(cx).chips().to_vec());
+    assert_eq!(chips.len(), 1);
+    assert!(chips[0].label.contains("turns"), "the chip shows what was picked: {}", chips[0].label);
+    let comment = super::mentions::Comment::from_reference(&chips[0].reference).unwrap();
+    assert_eq!(comment.text, "Faster");
+    assert_eq!(marks(&mut d), [true], "marked, with its flag");
+
+    // Sent: the draft goes, and the message's chip keeps it marked.
+    let shown = d.cx.update(|_, cx| super::composer_view::replace_file_mentions(&composer.read(cx).content(), super::composer_view::Mentions::Chips));
+    d.act(move |s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::User(Message { text: shown.clone().into(), at: None }));
+        s.quote_marks.clear();
+        s.composer.update(cx, |c, cx| c.set_content(Default::default(), cx));
+    });
+    d.settle();
+    assert_eq!(marks(&mut d), [true], "still marked once sent");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 #[gpui::test]
 fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     use crate::model::{Block, Message};
@@ -1600,8 +1936,9 @@ fn finds_files_by_name(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// ⌘ , opens settings with the search box taking the keys; typing filters
-/// across sections, and esc closes the dialog even from the search box.
+/// ⌘ , opens settings in a window of its own with the search box taking the
+/// keys; typing filters across sections, and esc closes the window even from
+/// the search box.
 #[gpui::test]
 fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
@@ -1609,19 +1946,29 @@ fn searches_and_closes_settings(cx: &mut TestAppContext) {
     let mut d = boot(cx, &config);
     d.settle();
     d.keys("cmd-,");
-    assert!(d.read(|s| s.prefs_open));
+    let handle = d.read(|s| s.prefs_window).expect("settings open in a window");
+    // ⌘ , again brings that window forward rather than opening another.
+    d.keys("cmd-,");
+    assert!(d.read(|s| s.prefs_window == Some(handle)));
+    assert_eq!(d.cx.windows().len(), 2);
+    let mut prefs = VisualTestContext::from_window(handle, d.cx);
     let search = d.read(|s| s.prefs_search.clone());
-    let focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
+    let focused = prefs.update(|window, cx| gpui::Focusable::focus_handle(search.read(cx), cx).is_focused(window));
     assert!(focused, "the search box takes the keys");
     // In one go: gpui keeps the bounds of rows drawn in earlier frames, so a
     // letter at a time would leave every row's behind.
-    d.cx.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
-    d.settle();
+    prefs.update(|window, cx| search.update(cx, |i, cx| i.set_value("indent", window, cx)));
+    prefs.run_until_parked();
+    prefs.update(|window, _| window.refresh());
+    prefs.run_until_parked();
     // The matching row drew, from another section; the others didn't.
-    assert!(d.cx.debug_bounds("pref-row:Indent guides").is_some());
-    assert!(d.cx.debug_bounds("pref-row:Tab width").is_none());
-    d.keys("escape");
-    assert!(d.read(|s| !s.prefs_open));
+    assert!(prefs.debug_bounds("pref-row:Indent guides").is_some());
+    assert!(prefs.debug_bounds("pref-row:Tab width").is_none());
+    prefs.simulate_keystrokes("escape");
+    prefs.run_until_parked();
+    d.settle();
+    assert!(d.read(|s| !s.prefs_open && s.prefs_window.is_none()));
+    assert_eq!(d.cx.windows().len(), 1);
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2101,6 +2448,90 @@ fn serves_a_paired_phone(cx: &mut TestAppContext) {
     assert_eq!(sent(&mut d, 2, "rejected").len(), 1);
     d.act(|s, cx| s.remote_incoming(Incoming::Hello { conn: 3, device: "phone".into(), name: "Test phone".into(), secret: None }, cx));
     assert_eq!(sent(&mut d, 3, "rejected").len(), 1);
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Files dragged from Finder onto the chat, its transcript or its composer,
+/// go into the message as chips.
+#[gpui::test]
+fn drops_files_into_chat(cx: &mut TestAppContext) {
+    use gpui::{ExternalPaths, FileDropEvent};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    let chat = d.cx.debug_bounds("chat").expect("the chat is drawn");
+    let field = d.cx.debug_bounds("composer").expect("the composer is drawn");
+    // The platform's paths can't be made here, so an empty drop stands in:
+    // landing, it puts the caret in the composer.
+    for at in [point(chat.center().x, chat.top() + px(40.)), field.center()] {
+        d.cx.update(|window, _| window.blur());
+        d.settle();
+        d.cx.simulate_event(FileDropEvent::Entered { position: at, paths: ExternalPaths::default() });
+        d.cx.simulate_event(FileDropEvent::Pending { position: at });
+        d.cx.simulate_event(FileDropEvent::Submit { position: at });
+        d.settle();
+        assert!(d.cx.update(|window, cx| composer.read(cx).is_focused(window)), "a drop at {at:?} lands in the composer");
+    }
+    let ws = d.ws.clone();
+    let util = project.join("src/util.rs");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.insert_dropped_paths(&[util.clone()], window, cx)));
+    d.settle();
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).chips().len()), 1, "the dropped file is a chip");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// ⌘ K lists the open tabs and the commands; typing narrows them, ↵ runs a
+/// command, picking a tab shows it, and esc puts the panel away.
+#[gpui::test]
+fn launches_from_command_k(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let main = project.join("src/main.rs");
+    let file = main.clone();
+    d.act(move |s, cx| s.open(TabKind::File(file), cx));
+    d.act(|s, cx| s.cycle(-1, cx));
+    assert_eq!(d.active(), TabKind::Chat);
+
+    d.keys("cmd-k");
+    assert!(d.read(|s| s.launcher.open));
+    // The open file comes first with nothing typed: ↵ shows it.
+    d.keys("enter");
+    assert!(d.read(|s| !s.launcher.open));
+    assert_eq!(d.active(), TabKind::File(main));
+
+    // Typing ranks the commands: "oterm" runs Open Terminal.
+    d.keys("cmd-k o t e r m enter");
+    assert!(d.read(|s| !s.launcher.open));
+    assert!(matches!(d.active(), TabKind::Terminal(_)), "{:?}", d.active());
+
+    d.keys("cmd-k");
+    assert!(d.read(|s| s.launcher.open));
+    d.keys("escape");
+    assert!(d.read(|s| !s.launcher.open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Closing ⌘K or the find bar gives the keys back to what had them.
+#[gpui::test]
+fn panels_give_focus_back(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let ws = d.ws.clone();
+    let composer_focused = |d: &mut Driver| d.cx.update(|window, cx| gpui::Focusable::focus_handle(ws.read(cx).composer.read(cx), cx).is_focused(window));
+    d.cx.update(|window, cx| ws.read(cx).composer.clone().update(cx, |c, cx| c.focus(window, cx)));
+    d.settle();
+    assert!(composer_focused(&mut d));
+    for (open, close) in [("cmd-k", "escape"), ("cmd-f", "escape")] {
+        d.keys(open);
+        assert!(!composer_focused(&mut d), "{open} takes the keys");
+        d.keys(close);
+        assert!(composer_focused(&mut d), "closing what {open} opened gives them back");
+    }
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 

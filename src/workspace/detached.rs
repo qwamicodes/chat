@@ -176,17 +176,27 @@ impl Workspace {
             overlays.push(overlay);
         }
         if let Some(menu) = self.popup.clone().filter(|_| self.popup_window.is_none_or(|w| w == here)) {
+            let reveal = super::bubble::reveal(self.popup_opened);
             overlays.push(
                 deferred(
                     anchored()
                         .anchor(self.popup_corner)
                         .position(self.popup_position)
                         .snap_to_window_with_margin(px(8.))
-                        .child(menu),
+                        .child(super::bubble::bubble(
+                            div().opacity(reveal).child(menu),
+                            self.popup_from,
+                            self.popup_opened,
+                            Self::bubble_look(cx),
+                            self.popup_settled.clone(),
+                        )),
                 )
                 .with_priority(2)
                 .into_any_element(),
             );
+        }
+        if let Some(closing) = self.popup_closing.as_ref().filter(|c| c.window == here && !c.done()) {
+            overlays.push(deferred(closing.element()).with_priority(2).into_any_element());
         }
         overlays
     }

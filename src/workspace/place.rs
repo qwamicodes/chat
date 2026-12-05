@@ -29,7 +29,7 @@ fn keep(kind: &TabKind) -> Option<LastTab> {
             LastTab::TurnDiff { root: root.clone(), start: start.clone(), end: end.clone(), path: path.clone() }
         }
         TabKind::Plan => LastTab::Plan,
-        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::CommitMessage => return None,
+        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::CommitMessage | TabKind::CommitDiff(..) | TabKind::Subagent(_) => return None,
     })
 }
 
@@ -78,9 +78,10 @@ impl Workspace {
             self.projects.get(project)?.threads.iter().find(|t| t.id == id)?.stored
         };
         let mut views = std::collections::BTreeMap::new();
-        for (&p, v) in &self.views {
-            if let Some(project) = self.projects.get(p) {
-                views.insert(project.key(), view(&v.tabs, v.active, stored(p, v.thread)));
+        // Views are kept by project id; the store's threads, by project index.
+        for (&id, v) in &self.views {
+            if let Some(p) = self.projects.iter().position(|project| project.id == id) {
+                views.insert(self.projects[p].key(), view(&v.tabs, v.active, stored(p, v.thread)));
             }
         }
         let current = self.current_thread().map(|t| t.id);
@@ -131,7 +132,8 @@ impl Workspace {
                 }
             }
             let thread = thread_id(self, p, view);
-            self.views.insert(p, ProjectView { tabs, active, expanded: HashSet::new(), terminals: Terminals::new(), thread, git_repo: None });
+            let id = self.projects[p].id;
+            self.views.insert(id, ProjectView { tabs, active, expanded: HashSet::new(), terminals: Terminals::new(), thread, git_repo: None });
         }
         // The project on show: its thread, then its tabs, as they were.
         self.project = project;

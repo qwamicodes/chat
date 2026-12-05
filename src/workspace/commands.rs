@@ -12,22 +12,7 @@ fn command_prefix(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((start, prefix))
 }
 
-/// Where each known command in `text` is, `/` included: a word that's a
-/// command the agent or the app knows, wherever it stands.
-pub(super) fn command_ranges(text: &str, known: &[String]) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    for word in text.split_inclusive(char::is_whitespace) {
-        let bare = word.trim_end();
-        if let Some(name) = bare.strip_prefix('/')
-            && known.iter().any(|k| k == name)
-        {
-            out.push(at..at + bare.len());
-        }
-        at += word.len();
-    }
-    out
-}
+pub(super) use chat_widgets::composer::command_ranges;
 
 /// A message with a command used mid-way: the command moved to the front,
 /// where agents run it, with what was around it as its words. A message
@@ -196,7 +181,7 @@ impl Workspace {
                     .hover(|row| row.bg(rgb(colors.popover_hover)))
                     .child(
                         div()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::mono_size()))
                             .child(format!("/{name}")),
                     )

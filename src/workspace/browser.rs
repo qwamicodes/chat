@@ -573,7 +573,7 @@ impl BrowserView {
                 .border_color(rgb(colors.border))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(colors.hover)))
-                .child(div().when(mono, |d| d.font_family(crate::theme::mono())).text_color(rgb(colors.blue)).child(title))
+                .child(div().when(mono, |d| d.mono_font()).text_color(rgb(colors.blue)).child(title))
                 .child(div().flex_1())
                 .child(label(colors, detail))
         };
@@ -753,11 +753,17 @@ impl BrowserView {
         let _ = self.webview.read(cx).raw().reload();
     }
 
-    /// Show the native view or hide it, when that changes.
+    /// Show the native view or hide it, when that changes. A hidden one is
+    /// also laid out of sight: AppKit still hands file drags to a hidden
+    /// WKWebView under the pointer, which takes them from the chat. Shown
+    /// again, its tab lays it back in place on the next frame.
     pub(super) fn set_shown(&mut self, shown: bool, cx: &mut App) {
         if self.shown != shown {
             self.shown = shown;
             self.webview.update(cx, |w, _| if shown { w.show() } else { w.hide() });
+            if !shown {
+                self.park(cx);
+            }
         }
     }
 
@@ -854,8 +860,9 @@ impl Render for BrowserView {
             self.start_view(cx)
         } else {
             match self.viewport.width().filter(|_| self.canvas_platform.is_none()) {
-                // The panel divider on the left is drawn just inside this pane: room for it.
-                None => div().size_full().pl(px(1.)).child(self.webview.clone()).into_any_element(),
+                // The panel dividers either side sit on this pane's edges: room for them,
+                // or the page, drawn over the window, covers them.
+                None => div().size_full().px(px(1.)).child(self.webview.clone()).into_any_element(),
                 // Narrower, centred, edged, as a device would show it.
                 Some(width) => row()
                     .size_full()
@@ -888,6 +895,52 @@ pub(super) fn crop(a: &Annotation) -> Rect {
 /// Picture the page as WebKit draws it, or part of it, `width` points wide if
 /// given (the screen's resolution otherwise); `done` gets TIFF bytes, or
 /// nothing if WebKit couldn't.
+/// Give the keys back to GPUI's view when AppKit has left them nowhere useful.
+/// A WKWebView that's hidden, parked or closed while it has the keys hands
+/// them to the bare window (GPUI's view doesn't accept first responder, so
+/// AppKit won't pick it), and every keystroke is dropped: the composer shows
+/// its caret but takes nothing. A page that's showing keeps its keys.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc's macros test cfgs of their own.
+pub(super) fn reclaim_keys(window: &Window) {
+    // A test's window has no AppKit view behind it, and panics when asked for one.
+    if cfg!(test) {
+        return;
+    }
+    use objc::runtime::{BOOL, NO, Object};
+    use objc::{msg_send, sel, sel_impl};
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    let view = handle.ns_view.as_ptr() as *mut Object;
+    // SAFETY: GPUI's own view and its window, used on the main thread, where
+    // GPUI draws; `isKindOfClass:` guards the NSView-only messages.
+    unsafe {
+        let ns_window: *mut Object = msg_send![view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let responder: *mut Object = msg_send![ns_window, firstResponder];
+        if responder == view {
+            return;
+        }
+        let stranded = responder.is_null() || responder == ns_window || {
+            let is_view: BOOL = msg_send![responder, isKindOfClass: objc::class!(NSView)];
+            is_view != NO && {
+                let hidden: BOOL = msg_send![responder, isHiddenOrHasHiddenAncestor];
+                let home: *mut Object = msg_send![responder, window];
+                hidden != NO || home != ns_window
+            }
+        };
+        if stranded {
+            let _: BOOL = msg_send![ns_window, makeFirstResponder: view];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn reclaim_keys(_: &Window) {}
+
 fn snapshot(webview: &wry::WebView, rect: Option<Rect>, width: Option<f64>, done: impl FnOnce(Option<Vec<u8>>) + 'static) {
     use objc2_app_kit::NSImage;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -1065,7 +1118,7 @@ impl Workspace {
     /// Show the page whose tab is active and hide the rest; all of them while
     /// a menu or card of the app's own is open, as those would be drawn under it.
     pub(super) fn sync_browsers(&self, cx: &mut Context<Self>) {
-        let covered = self.popup.is_some() || self.renaming.is_some() || self.prefs_open || self.dashboard.is_some();
+        let covered = self.popup.is_some() || self.renaming.is_some() || self.dashboard.is_some();
         let active = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Browser(id)) if !covered => Some(*id),
             _ => None,

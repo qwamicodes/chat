@@ -13,6 +13,65 @@ use gpui_component::{
     tooltip::Tooltip,
 };
 
+/// How tall the fade is where the rail's projects meet the pill below.
+const RAIL_FADE: f32 = 24.;
+
+/// One end of the pill at the foot of the rail (`top` or bottom), lit in blue
+/// when `lit`, with a count in the corner when `count` isn't zero.
+/// Where a rail button sits in its pill, which decides the corners it rounds.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Cap {
+    Top,
+    Middle,
+    Bottom,
+}
+
+pub(super) fn rail_button(
+    colors: Palette,
+    id: &'static str,
+    glyph: impl Into<Icon>,
+    lit: bool,
+    count: usize,
+    tip: Option<&'static str>,
+    cap: Cap,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(cap == Cap::Top, |s| s.rounded_t_full())
+        .when(cap == Cap::Bottom, |s| s.rounded_b_full())
+        .when(lit, |s| s.bg(rgb(colors.selected)))
+        .text_color(rgb(if lit { colors.blue } else { colors.muted }))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(colors.popover_hover)).text_color(rgb(if lit { colors.blue } else { colors.text })))
+        .child(glyph.into().size(px(15.)))
+        .when(count > 0, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(-3.))
+                    .right(px(-3.))
+                    .min_w(px(14.))
+                    .h(px(14.))
+                    .px(px(3.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(colors.blue))
+                    .text_color(rgb(colors.primary_text))
+                    .text_size(px(8.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(count.to_string()),
+            )
+        })
+        .when_some(tip, |b, tip| b.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)))
+}
+
 /// Threads with nothing new for this long fade back in the list: three days.
 const STALE_THREAD_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 
@@ -70,7 +129,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
     match kind {
         TabKind::Chat => Glyph::Message.into(),
         TabKind::File(_) => Glyph::FileCode.into(),
-        TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::TurnDiff { .. } => Glyph::FileDiff.into(),
+        TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::CommitDiff(..) | TabKind::TurnDiff { .. } => Glyph::FileDiff.into(),
         TabKind::Plan => Glyph::CircleDashed.into(),
         TabKind::CommitMessage => Glyph::Branch.into(),
         TabKind::Terminal(_) => Glyph::Terminal.into(),
@@ -78,6 +137,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::GitOutput(_) => Glyph::Branch.into(),
         TabKind::Browser(_) => Glyph::Globe.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
+        TabKind::Subagent(_) => Glyph::Subagent.into(),
     }
 }
 
@@ -126,7 +186,7 @@ fn initials(name: &str) -> String {
 }
 
 /// How long a project goes without activity before its colour greys out.
-const STALE_MS: i64 = 24 * 60 * 60 * 1000;
+const STALE_MS: i64 = 48 * 60 * 60 * 1000;
 
 /// A project's colour, from its whole path, so no two folders on disk share
 /// one by name alone. FNV-1a, so it doesn't change between Rust releases. Any hue
@@ -383,6 +443,29 @@ impl Workspace {
         self.open_popover("code-menu", position, Corner::TopLeft, 200., None, build, window, cx);
     }
 
+    /// The composer's right-click menu: the usual edits on its text.
+    pub(super) fn composer_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let composer = self.composer.clone();
+        let build: crate::menu::Builder = Rc::new(move |cx: &App| {
+            let selected = composer.read(cx).has_selection();
+            let pasteable = cx.read_from_clipboard().is_some_and(|c| c.text().is_some_and(|t| !t.is_empty()));
+            let item = |label: &'static str, keys: &'static str, disabled: bool, f: fn(&mut composer::Composer, &mut Window, &mut Context<composer::Composer>)| {
+                let composer = composer.clone();
+                crate::menu::Entry::Item(
+                    crate::menu::Item::new(label).detail(keys).disabled(disabled).on_click(move |window, cx| composer.update(cx, |c, cx| f(c, window, cx))),
+                )
+            };
+            vec![
+                item("Cut", "⌘X", !selected, |c, w, cx| c.cut(&gpui_component::input::Cut, w, cx)),
+                item("Copy", "⌘C", !selected, |c, w, cx| c.copy(&gpui_component::input::Copy, w, cx)),
+                item("Paste", "⌘V", !pasteable, |c, w, cx| c.paste(&gpui_component::input::Paste, w, cx)),
+                crate::menu::Entry::Separator,
+                item("Select All", "⌘A", false, |c, w, cx| c.select_all(&gpui_component::input::SelectAll, w, cx)),
+            ]
+        });
+        self.open_popover("composer-menu", position, Corner::TopLeft, 180., None, build, window, cx);
+    }
+
     /// Copy a link to `path` on its remote, saying how it went by the pointer.
     fn copy_link(&mut self, path: &Path, lines: Option<(usize, usize)>, permalink: bool, point: Point<Pixels>, cx: &mut Context<Self>) {
         match crate::git::remote_link(path, lines, permalink) {
@@ -449,9 +532,20 @@ impl Workspace {
     pub(super) fn rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let mut list = col().items_center().pt_2().gap(px(2.));
+        // Stale projects with nothing to show fold away behind one tile, once
+        // there are more than two of them. The one open never folds.
+        let folds = |i: usize, p: &crate::model::Project| {
+            let last = p.threads.iter().filter_map(|t| t.last_active()).max();
+            p.path.is_some()
+                && self.project != i
+                && last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS)
+                && !p.threads.iter().any(|t| t.unread || matches!(t.state, ThreadState::Running | ThreadState::Waiting))
+        };
+        let folding = self.projects.iter().enumerate().filter(|(i, p)| folds(*i, p)).count() > 2;
+        let mut folded = Vec::new();
         for (i, p) in self.projects.iter().enumerate() {
             let active = self.project == i;
-            // Projects untouched for a day fade to grey. One with no times at
+            // Projects untouched for two days fade to grey. One with no times at
             // all, like one just added, keeps its colour.
             let last = p.threads.iter().filter_map(|t| t.last_active()).max();
             let stale = last.is_some_and(|at| crate::model::now_ms() - at > STALE_MS);
@@ -483,123 +577,199 @@ impl Workspace {
                 0 => tip,
                 n => format!("{tip} · {n} unread"),
             };
-            list = list.child(
-                row()
-                    .id(("project", i))
-                    .relative()
-                    .w(px(RAIL))
-                    .h(px(42.))
-                    .justify_center()
-                    .cursor_pointer()
-                    .when(active, |s| {
-                        s.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(11.))
-                                .w(px(3.))
-                                .h(px(20.))
-                                .rounded(px(2.))
-                                .bg(rgb(colors.blue)),
-                        )
-                    })
-                    .child(
+            let item = row()
+                .id(("project", i))
+                .relative()
+                .w(px(RAIL))
+                .h(px(42.))
+                .justify_center()
+                .cursor_pointer()
+                .when(active, |s| {
+                    s.child(
                         div()
-                            .relative()
-                            .group("project")
-                            .size(px(34.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .map(|s| match p.path {
-                                Some(_) => s.child(face(
-                                    &p.name,
-                                    hue,
-                                    34.,
-                                    if active { 0.24 } else { 0.14 },
-                                    (!active).then_some(0.24),
-                                )),
-                                None => s
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(if active { Hsla::from(rgb(colors.blue)) } else { transparent_black() })
-                                    .bg(Hsla::from(rgb(hue)).opacity(if active { 0.24 } else { 0.14 }))
-                                    .text_color(rgb(hue))
-                                    .when(!active, |s| s.hover(|s| s.bg(Hsla::from(rgb(hue)).opacity(0.24))))
-                                    .child(icon(Glyph::Message).size(px(15.))),
-                            })
-                            // One mark: finished threads you haven't looked at, counted on
-                            // a pill, orange and breathing while an agent still works there;
-                            // otherwise an orange breathing dot for one at work, or a blue
-                            // one for one waiting on you.
-                            .map(|s| {
-                                let at = |d: Div| d.absolute().top(px(if p.path.is_some() { 0. } else { -3. })).right(px(-4.));
-                                let count = |bg: u32| {
-                                    div()
-                                        .min_w(px(14.))
-                                        .h(px(14.))
-                                        .px(px(3.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(rgb(bg))
-                                        .text_color(rgb(colors.primary_text))
-                                        .text_size(px(crate::theme::scaled_ui(9.)))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(if unread > 9 { "9+".to_string() } else { unread.to_string() })
-                                };
-                                let dot = |bg: u32| div().size(px(10.)).rounded_full().border_2().border_color(rgb(colors.chrome)).bg(rgb(bg));
-                                match (unread > 0, running, review) {
-                                    (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
-                                    (true, false, _) => s.child(at(count(colors.blue))),
-                                    // A plain dot: the halo needs no ring to stand apart.
-                                    (false, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
-                                    (false, false, true) => s.child(at(dot(colors.blue))),
-                                    _ => s,
-                                }
-                            }),
+                            .absolute()
+                            .left_0()
+                            .top(px(11.))
+                            .w(px(3.))
+                            .h(px(20.))
+                            .rounded(px(2.))
+                            .bg(rgb(colors.blue)),
                     )
-                    .map(|s| match dash {
-                        Some(below) => s.child(
-                            div()
-                                .absolute()
-                                .left(px((RAIL - 24.) / 2.))
-                                .when(below, |s| s.bottom(px(-2.5)))
-                                .when(!below, |s| s.top(px(-2.5)))
-                                .w(px(24.))
-                                .h(px(3.))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .group("project")
+                        .size(px(34.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .map(|s| match p.path {
+                            Some(_) => s.child(face(
+                                &p.name,
+                                hue,
+                                34.,
+                                if active { 0.24 } else { 0.14 },
+                                (!active).then_some(0.24),
+                            )),
+                            None => s
                                 .rounded_full()
-                                .bg(rgb(colors.blue)),
-                        ),
-                        None => s,
-                    })
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |s, _, _, cx| s.select_project(i, cx)))
-                    .when(p.path.is_some(), |s| {
-                        let dragged = DraggedProject { index: i, name: p.name.clone(), hue };
-                        s.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                            s.project_menu(i, e.position, window, cx);
-                        }))
-                        // Drag a project onto another to take its place.
-                        .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
-                        // The gap the cursor is nearest: above this project, or below it.
-                        .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
-                            if !e.bounds.contains(&e.event.position) {
-                                return;
+                                .border_2()
+                                .border_color(if active { Hsla::from(rgb(colors.blue)) } else { transparent_black() })
+                                .bg(Hsla::from(rgb(hue)).opacity(if active { 0.24 } else { 0.14 }))
+                                .text_color(rgb(hue))
+                                .when(!active, |s| s.hover(|s| s.bg(Hsla::from(rgb(hue)).opacity(0.24))))
+                                .child(icon(Glyph::Message).size(px(15.))),
+                        })
+                        // One mark: finished threads you haven't looked at, counted on
+                        // a pill, orange and breathing while an agent still works there;
+                        // otherwise an orange breathing dot for one at work, or a blue
+                        // one for one waiting on you.
+                        .map(|s| {
+                            let at = |d: Div| d.absolute().top(px(if p.path.is_some() { 0. } else { -3. })).right(px(-4.));
+                            let count = |bg: u32| {
+                                div()
+                                    .min_w(px(14.))
+                                    .h(px(14.))
+                                    .px(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(rgb(bg))
+                                    .text_color(rgb(colors.primary_text))
+                                    .text_size(px(crate::theme::scaled_ui(9.)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(if unread > 9 { "9+".to_string() } else { unread.to_string() })
+                            };
+                            let dot = |bg: u32| div().size(px(8.)).rounded_full().bg(rgb(bg)).mt(px(1.)).mr(px(1.));
+                            match (unread > 0, running, review) {
+                                (true, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, count(colors.orange)))),
+                                (true, false, _) => s.child(at(count(colors.blue))),
+                                // A plain dot: the halo needs no ring to stand apart.
+                                (false, true, _) => s.child(at(pulse(("project-pulse", i), colors.orange, div().size(px(8.)).rounded_full().bg(rgb(colors.orange)))).mt(px(1.)).mr(px(1.))),
+                                (false, false, true) => s.child(at(dot(colors.blue))),
+                                _ => s,
                             }
-                            let below = e.event.position.y > e.bounds.center().y;
-                            let slot = Some((e.drag(cx).index, i + below as usize));
-                            if s.drop_slot != slot {
-                                s.drop_slot = slot;
-                                cx.notify();
-                            }
-                        }))
-                    }),
-            );
+                        }),
+                )
+                .map(|s| match dash {
+                    Some(below) => s.child(
+                        div()
+                            .absolute()
+                            .left(px((RAIL - 24.) / 2.))
+                            .when(below, |s| s.bottom(px(-2.5)))
+                            .when(!below, |s| s.top(px(-2.5)))
+                            .w(px(24.))
+                            .h(px(3.))
+                            .rounded_full()
+                            .bg(rgb(colors.blue)),
+                    ),
+                    None => s,
+                })
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(cx.listener(move |s, _, _, cx| s.select_project(i, cx)))
+                .when(p.path.is_some(), |s| {
+                    let dragged = DraggedProject { index: i, name: p.name.clone(), hue };
+                    s.on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        s.project_menu(i, e.position, window, cx);
+                    }))
+                    // Drag a project onto another to take its place.
+                    .on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
+                    // The gap the cursor is nearest: above this project, or below it.
+                    .on_drag_move(cx.listener(move |s, e: &DragMoveEvent<DraggedProject>, _, cx| {
+                        if !e.bounds.contains(&e.event.position) {
+                            return;
+                        }
+                        let below = e.event.position.y > e.bounds.center().y;
+                        let slot = Some((e.drag(cx).index, i + below as usize));
+                        if s.drop_slot != slot {
+                            s.drop_slot = slot;
+                            cx.notify();
+                        }
+                    }))
+                });
+            if folding && folds(i, p) {
+                folded.push(item);
+                continue;
+            }
+            list = list.child(item);
             // Regular chat is its own thing: a rule sets it apart from projects.
             if p.path.is_none() {
                 list = list.child(div().w(px(24.)).h(px(1.)).my(px(4.)).bg(rgb(colors.border)));
+            }
+        }
+        if !folded.is_empty() {
+            let open = self.fold_open;
+            let count = folded.len();
+            list = list.child(
+                row().w(px(RAIL)).h(px(42.)).justify_center().child(
+                    div()
+                        .id("rail-fold")
+                        .debug_selector(|| "rail-fold".into())
+                        .relative()
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(rgb(if open { colors.selected } else { colors.hover }))
+                        .text_color(rgb(if open { colors.text } else { colors.muted }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(colors.selected)).text_color(rgb(colors.text)))
+                        .child(icon(Glyph::FolderTree).size(px(15.)))
+                        // How many are folded, on a grey pill where a project's
+                        // unread count would sit.
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(-4.))
+                                .right(px(-5.))
+                                .min_w(px(14.))
+                                .h(px(14.))
+                                .px(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(rgb(colors.muted))
+                                .text_color(rgb(colors.chrome))
+                                .text_size(px(crate::theme::scaled_ui(9.)))
+                                .font_weight(FontWeight::BOLD)
+                                .child(if count > 9 { "9+".to_string() } else { count.to_string() }),
+                        )
+                        .tooltip(move |w, cx| {
+                            let verb = if open { "Hide" } else { "Show" };
+                            Tooltip::new(format!("{verb} {count} inactive projects")).build(w, cx)
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.fold_open = !s.fold_open;
+                            s.fold_toggled = true;
+                            cx.notify();
+                        })),
+                ),
+            );
+            // The folded projects slide down out of the tile, and back up into
+            // it. Never toggled, a closed fold shows nothing rather than
+            // playing its closing.
+            if open || self.fold_toggled {
+                let full = count as f32 * 42. + (count - 1) as f32 * 2.;
+                list = list.child(
+                    col()
+                        .w(px(RAIL))
+                        .items_center()
+                        .gap(px(2.))
+                        .overflow_hidden()
+                        .children(folded)
+                        .with_animation(
+                            ("rail-fold-slide", open as usize),
+                            Animation::new(Duration::from_millis(260)).with_easing(gpui::ease_out_quint()),
+                            move |d, t| {
+                                let t = if open { t } else { 1. - t };
+                                d.h(px(full * t)).opacity(t)
+                            },
+                        ),
+                );
             }
         }
         list = list.child(
@@ -634,32 +804,53 @@ impl Workspace {
             .border_color(rgb(colors.border))
             .child(
                 div()
-                    .id("rail-list")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    // Dropped anywhere on the rail, even between two projects:
-                    // it lands in the gap the dash showed.
-                    .on_drop(cx.listener(|s, d: &DraggedProject, _, cx| {
-                        if let Some((_, slot)) = s.drop_slot.take() {
-                            // Taking the project out shifts the gaps below it up by one.
-                            s.move_project(d.index, if slot > d.index { slot - 1 } else { slot }, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(list),
+                    .child(
+                        div()
+                            .id("rail-list")
+                            .size_full()
+                            .overflow_y_scroll()
+                            // Dropped anywhere on the rail, even between two projects:
+                            // it lands in the gap the dash showed.
+                            .on_drop(cx.listener(|s, d: &DraggedProject, _, cx| {
+                                if let Some((_, slot)) = s.drop_slot.take() {
+                                    // Taking the project out shifts the gaps below it up by one.
+                                    s.move_project(d.index, if slot > d.index { slot - 1 } else { slot }, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(list.pb(px(RAIL_FADE))),
+                    )
+                    // The list fades into the rail's foot rather than being
+                    // cut off by the pill below it.
+                    .child(
+                        div().absolute().left_0().right_0().bottom_0().h(px(RAIL_FADE)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(colors.chrome << 8), 0.),
+                            linear_color_stop(rgb(colors.chrome), 1.),
+                        )),
+                    ),
             )
             .child(
-                col()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(2.))
-                    .pb(px(6.))
-                    .child(self.remote_button(cx))
-                    .child(
-                        icon_button("open-prefs", IconName::Settings, "Settings · ⌘ ,")
-                            .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
-                    ),
+                col().flex_shrink_0().items_center().pb(px(8.)).child(
+                    // Install-and-restart (in Chat's own repository), remote
+                    // devices and Settings: one pill split by hairlines.
+                    col()
+                        .w(px(28.))
+                        .rounded_full()
+                        .bg(rgb(colors.hover))
+                        .when_some(self.install_button(cx), |pill, install| {
+                            pill.child(install).child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
+                        })
+                        .child(self.remote_button(cx))
+                        .child(div().mx(px(6.)).h(px(1.)).bg(rgb(colors.border)))
+                        .child(
+                            rail_button(colors, "open-prefs", Glyph::Settings, false, 0, Some("Settings · ⌘ ,"), Cap::Bottom)
+                                .on_click(cx.listener(|s, _, w, cx| s.open_prefs(&OpenPreferences, w, cx))),
+                        ),
+                ),
             )
             .into_any_element()
     }
@@ -684,7 +875,7 @@ impl Workspace {
             .text_color(rgb(colors.muted))
             .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
             .child(icon(IconName::SortDescending))
-            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx));
+            .when(!self.popover_open("thread-sort"), |s| s.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx)));
         self.popover_trigger("thread-sort", trigger, Corner::TopLeft, 180., None, |s, weak, _| {
             let item = |label: &'static str, sort: ThreadSort| {
                 let weak = weak.clone();
@@ -710,7 +901,7 @@ impl Workspace {
         let query = self.thread_search.read(cx).value().trim().to_string();
         let q = query.to_lowercase();
         // Content hits for this query, once the background search is back.
-        let hits = self.thread_hits.as_ref().filter(|r| r.project == self.project && r.query == query);
+        let hits = self.thread_hits.as_ref().filter(|r| r.project == self.current_project().id && r.query == query);
         let searching = !q.is_empty() && hits.is_none();
         let mut list = col().py_1();
         let mut shown = 0;
@@ -907,6 +1098,68 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// A tab's name and what tells it apart from others of its kind.
+    pub(super) fn tab_name(&self, kind: &TabKind, cx: &App) -> (String, String) {
+        match kind {
+            TabKind::Chat => ("Chat".to_string(), String::new()),
+            TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
+                let relative = self.current_project().relative(path);
+                // Outside the project (a library's source), from home.
+                let relative = if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() };
+                let (name, dir) = split_path(&relative);
+                let detail = match kind {
+                    TabKind::GitDiff(_, staged) => {
+                        let section = if *staged { "Staged" } else { "Unstaged" };
+                        if dir.is_empty() { section.to_string() } else { format!("{section} · {dir}") }
+                    }
+                    _ => dir.to_string(),
+                };
+                (name.to_string(), detail)
+            }
+            TabKind::Terminal(cwd) => {
+                // With several folders, which one it's in tells the terminals apart.
+                let many = self.current_project().roots().len() > 1;
+                ("Terminal".to_string(), if many { crate::model::folder_name(cwd) } else { String::new() })
+            }
+            TabKind::ServerLog(name, root) => {
+                let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                (format!("{name} logs"), folder)
+            }
+            TabKind::GitOutput(root) => {
+                let many = self.current_project().roots().len() > 1;
+                ("Git output".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+            }
+            TabKind::Browser(id) => self.browser_label(*id, cx),
+            TabKind::Commits(root) => {
+                let many = self.current_project().roots().len() > 1;
+                ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+            }
+            TabKind::CommitDiff(_, sha, path) => {
+                let shown = path.to_string_lossy();
+                let (name, dir) = split_path(&shown);
+                let sha = super::history::short(sha);
+                (name.to_string(), if dir.is_empty() { sha } else { format!("{sha} · {dir}") })
+            }
+            TabKind::Subagent(id) => {
+                let tool = self.current_thread().and_then(|t| crate::model::find_subagent(&t.blocks, id));
+                let kind = tool.and_then(|t| t.subagent.as_ref()?.kind.clone());
+                let title = tool.map(|t| t.title.trim().to_string()).filter(|t| !t.is_empty());
+                match (title, kind) {
+                    (Some(title), kind) => (title, kind.unwrap_or_default()),
+                    (None, kind) => (kind.unwrap_or_else(|| "Subagent".into()), String::new()),
+                }
+            }
+            TabKind::TurnDiff { path: Some(path), .. } => {
+                let full = path.to_string_lossy().into_owned();
+                let (name, _) = split_path(&full);
+                (name.to_string(), "Turn".to_string())
+            }
+            TabKind::TurnDiff { path: None, .. } => ("Turn changes".to_string(), String::new()),
+            TabKind::Plan => ("Plan".to_string(), String::new()),
+            TabKind::CommitMessage => ("Commit message".to_string(), String::new()),
+        }
+    }
+
     pub(super) fn tabs_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         // The chat stays put at the start; the other tabs scroll behind it.
@@ -927,49 +1180,7 @@ impl Workspace {
             let pinned = t.fixed();
             let stale = self.stale(&t.kind).is_some();
             let group = SharedString::from(format!("tab-{}", t.id));
-            let (name, detail) = match &t.kind {
-                TabKind::Chat => ("Chat".to_string(), String::new()),
-                TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) => {
-                    let relative = self.current_project().relative(path);
-                    // Outside the project (a library's source), from home.
-                    let relative = if relative.is_absolute() { crate::model::tilde(&relative) } else { relative.to_string_lossy().into_owned() };
-                    let (name, dir) = split_path(&relative);
-                    let detail = match &t.kind {
-                        TabKind::GitDiff(_, staged) => {
-                            let section = if *staged { "Staged" } else { "Unstaged" };
-                            if dir.is_empty() { section.to_string() } else { format!("{section} · {dir}") }
-                        }
-                        _ => dir.to_string(),
-                    };
-                    (name.to_string(), detail)
-                }
-                TabKind::Terminal(cwd) => {
-                    // With several folders, which one it's in tells the terminals apart.
-                    let many = self.current_project().roots().len() > 1;
-                    ("Terminal".to_string(), if many { crate::model::folder_name(cwd) } else { String::new() })
-                }
-                TabKind::ServerLog(name, root) => {
-                    let folder = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    (format!("{name} logs"), folder)
-                }
-                TabKind::GitOutput(root) => {
-                    let many = self.current_project().roots().len() > 1;
-                    ("Git output".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
-                }
-                TabKind::Browser(id) => self.browser_label(*id, cx),
-                TabKind::Commits(root) => {
-                    let many = self.current_project().roots().len() > 1;
-                    ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
-                }
-                TabKind::TurnDiff { path: Some(path), .. } => {
-                    let full = path.to_string_lossy().into_owned();
-                    let (name, _) = split_path(&full);
-                    (name.to_string(), "Turn".to_string())
-                }
-                TabKind::TurnDiff { path: None, .. } => ("Turn changes".to_string(), String::new()),
-                TabKind::Plan => ("Plan".to_string(), String::new()),
-                TabKind::CommitMessage => ("Commit message".to_string(), String::new()),
-            };
+            let (name, detail) = self.tab_name(&t.kind, cx);
             // What the tab holds in full: the label is cut short, the tooltip isn't.
             let tip = {
                 let full = |path: &Path| crate::model::tilde(path);
@@ -986,6 +1197,11 @@ impl Workspace {
                     TabKind::TurnDiff { root, path: None, .. } => format!("Everything one turn changed · {}", full(root)),
                     TabKind::Plan => "This thread's plan".to_string(),
                     TabKind::CommitMessage => "The commit message, full size".to_string(),
+                    TabKind::CommitDiff(root, sha, path) => format!("Commit {} · {}", super::history::short(sha), full(&root.join(path))),
+                    TabKind::Subagent(_) => {
+                        let (name, kind) = self.tab_name(&t.kind, cx);
+                        if kind.is_empty() { format!("Subagent · {name}") } else { format!("{kind} subagent · {name}") }
+                    }
                     TabKind::Browser(id) => match self.browsers.get(id) {
                         Some(Ok(b)) => b.read(cx).url.clone(),
                         _ => "Browser".to_string(),
@@ -1019,7 +1235,7 @@ impl Workspace {
                         (TabKind::Browser(id), _) => self.browser_glyph(*id, cx).into(),
                         (kind, _) => tab_glyph(kind),
                     }).size(px(13.)).text_color(rgb(match (&t.kind, active) {
-                        (TabKind::Diff(_) | TabKind::GitDiff(..), _) => colors.amber,
+                        (TabKind::Diff(_) | TabKind::GitDiff(..) | TabKind::CommitDiff(..), _) => colors.amber,
                         (_, true) => colors.blue,
                         _ => colors.muted,
                     })))
@@ -1126,7 +1342,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::TurnDiff { .. } | TabKind::Plan | TabKind::CommitMessage => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::TurnDiff { .. } | TabKind::Plan | TabKind::CommitMessage => None,
         }
     }
 
@@ -1147,6 +1363,8 @@ impl Workspace {
             TabKind::TurnDiff { root, start, end, path: None } => return self.turn_all_view(root, start, end, window, cx),
             TabKind::Plan => return self.plan_view(window, cx),
             TabKind::CommitMessage => return self.commit_tab_view(cx),
+            TabKind::CommitDiff(root, sha, path) => return self.commit_diff_view(root, sha, path, window, cx),
+            TabKind::Subagent(id) => return self.subagent_view(id, window, cx),
         };
         // A Git diff that failed to load already says why in its place.
         let explained = match kind {

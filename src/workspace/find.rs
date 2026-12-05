@@ -11,12 +11,40 @@ const SHOWN_FILES: usize = 100;
 impl Workspace {
     // ── In the thread ───────────────────────────────────────────────────────
 
+    /// Note what has focus, before a panel takes it. Not the panels' own
+    /// fields: moving between ⌘K and a find bar keeps what was focused first.
+    pub(super) fn remember_focus(&mut self, window: &Window, cx: &App) {
+        let panels = [self.launcher.input.focus_handle(cx), self.thread_find.focus_handle(cx), self.file_find.focus_handle(cx)];
+        if let Some(now) = window.focused(cx).filter(|f| !panels.contains(f)) {
+            self.return_focus = Some(now);
+        }
+    }
+
+    /// Focus what had it before a panel opened; failing that, the composer
+    /// when the chat is showing, so typing carries on without a click.
+    pub(super) fn give_back_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.return_focus.take() {
+            Some(handle) => handle.focus(window),
+            None if self.tabs.get(self.active).is_some_and(|t| t.kind == TabKind::Chat) => {
+                self.composer.update(cx, |c, cx| c.focus(window, cx));
+            }
+            None => self.focus.focus(window),
+        }
+    }
+
     pub(super) fn open_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The transcript is the chat tab's: bring it forward.
+        let was = self.active;
         if let Some(chat) = self.tabs.iter().position(|t| t.kind == TabKind::Chat) {
             self.active = chat;
         }
         self.thread_find_open = true;
+        self.remember_focus(window, cx);
+        // What had focus was in the tab just left, out of sight: closing
+        // goes to the composer instead.
+        if self.active != was {
+            self.return_focus = None;
+        }
         self.thread_find.update(cx, |s, cx| s.focus(window, cx));
         window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
         self.sync_thread_find(true, cx);
@@ -25,7 +53,7 @@ impl Workspace {
     pub(super) fn close_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.thread_find_open = false;
         self.selection.borrow_mut().find = None;
-        self.focus.focus(window);
+        self.give_back_focus(window, cx);
         cx.notify();
     }
 
@@ -227,6 +255,7 @@ impl Workspace {
         self.side = Side::Files;
         self.file_find_open = true;
         self.file_find_selected = 0;
+        self.remember_focus(window, cx);
         self.file_find.update(cx, |s, cx| s.focus(window, cx));
         window.dispatch_action(Box::new(gpui_component::input::SelectAll), cx);
         self.ensure_mention_index(cx);
@@ -235,7 +264,7 @@ impl Workspace {
 
     pub(super) fn close_file_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_find_open = false;
-        self.focus.focus(window);
+        self.give_back_focus(window, cx);
         cx.notify();
     }
 

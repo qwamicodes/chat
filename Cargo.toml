@@ -1,11 +1,16 @@
-[package]
-name = "chat"
+[workspace]
+members = [".", "crates/*"]
+exclude = ["vendor", "poc", "mobile"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "A native GPUI agent IDE: projects, threads, and a tabbed workspace around the chat"
 
-[dependencies]
+[workspace.dependencies]
+chat-core = { path = "crates/core" }
+chat-widgets = { path = "crates/widgets" }
 gpui = "=0.2.2"
 gpui-component = { version = "=0.5.0", features = ["tree-sitter-languages", "webview"] }
 gpui-component-assets = "=0.5.0"
@@ -34,13 +39,10 @@ data-encoding = "2"
 qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "io-util", "macros", "fs"] }
 wry = { package = "lb-wry", version = "0.53.3" }
-
-[target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 block = "0.1"
 cocoa = "0.26"
 objc = "0.2"
-# The browser tab's snapshots, through the same bindings wry uses.
 objc2 = "0.6"
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3", features = ["CFCGTypes"] }
@@ -48,8 +50,47 @@ objc2-foundation = { version = "0.3", features = ["NSData", "NSError"] }
 objc2-app-kit = { version = "0.3", features = ["NSImage", "NSResponder", "NSView"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
 
+[package]
+name = "chat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A native GPUI agent IDE: projects, threads, and a tabbed workspace around the chat"
+
+[dependencies]
+chat-core.workspace = true
+chat-widgets.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+similar.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+lsp-types.workspace = true
+notify.workspace = true
+ignore.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+sha2.workspace = true
+hex.workspace = true
+qrcode.workspace = true
+wry.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc.workspace = true
+objc2.workspace = true
+block2.workspace = true
+objc2-core-foundation.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-web-kit.workspace = true
+
 [dev-dependencies]
-gpui = { version = "=0.2.2", features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
+chat-widgets = { workspace = true, features = ["test-support"] }
 
 [profile.dev]
 debug = 0

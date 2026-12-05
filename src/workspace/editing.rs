@@ -370,8 +370,7 @@ impl Workspace {
                     .id("file-editor")
                     .flex_1()
                     .min_h_0()
-                    .font_family(mono())
-                    .text_size(px(crate::theme::mono_size()))
+                    .editor_font()
                     .on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
                         if !*hovered {
                             let row = s.code_hover.take().map(|(_, row)| row);
@@ -379,7 +378,8 @@ impl Workspace {
                             cx.notify();
                         }
                     }))
-                    .child(Input::new(&edit.input).appearance(false).h_full()),
+                    // The input sets its own size from the interface's; the editor's wins.
+                    .child(Input::new(&edit.input).appearance(false).h_full().text_size(px(crate::theme::editor_size())).line_height(px(crate::theme::editor_line_height()))),
             )
             .into_any_element()
     }
@@ -551,15 +551,13 @@ impl Workspace {
                 let rows = old_at.get(&at.row).cloned().unwrap_or_default();
                 col()
                     .size_full()
-                    .font_family(mono())
-                    .text_size(px(crate::theme::mono_size()))
+                    .editor_font()
                     .children(rows.into_iter().map(|(at_line, hunk)| {
                         let text: SharedString = head.get(at_line).cloned().unwrap_or_default().into();
                         let marks = styles
                             .as_ref()
                             .and_then(|h| h.line(colors.dark, at_line))
                             .filter(|marks| marks.iter().all(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.end)))
-                            .cloned()
                             .unwrap_or_default();
                         let toggle = BarToggle { this: this.clone(), path: path.clone(), hunk, open: true };
                         row()

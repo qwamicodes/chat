@@ -1,48 +1,55 @@
 //! The window's state: which project and thread are showing, the open tabs and
 //! the panels around them. Views live in the submodules.
+mod ask;
 mod browser;
 mod browser_agent;
 mod canvas_view;
 mod dev_servers;
 mod served;
 mod chat;
+mod comments;
+mod composer_view;
 mod commands;
-mod composer;
+use chat_widgets::composer;
 mod dashboard;
 mod detached;
 mod editing;
 mod effort;
-mod file_kind;
+use chat_widgets::file_kind;
+use chat_widgets::mention::FileMention;
 mod find;
+mod launcher;
 mod chrome;
-mod md;
+use chat_widgets::md;
 mod media;
 mod mentions;
 mod missions;
 mod new_project;
 mod panes;
-mod retro_mac;
+use chat_widgets::retro_mac;
+mod self_update;
 mod preferences;
 mod remote;
-mod search;
-mod select;
+use chat_widgets::search;
+use chat_widgets::select;
 mod side;
 mod symbols;
 mod lsp;
 mod servers;
 mod git_panel;
 mod history;
-mod syntax;
-mod terminal;
+use chat_widgets::syntax;
+use chat_widgets::terminal;
 mod toast;
 mod turns;
 mod place;
 mod branch_prompt;
 mod plan_view;
 mod prs;
+mod transcript;
 mod usage;
+use chat_widgets::bubble;
 pub use terminal::init_terminal_keys;
-pub use syntax::editor_theme;
 mod ui;
 #[cfg(test)]
 mod e2e;
@@ -51,9 +58,9 @@ use crate::{
     agent::{self, Command, Event, Role, Setting},
     store,
     menu::{self as popover, Menu},
-    model::{Block, Project, Session, Thread, ThreadState, tilde},
+    model::{Block, Project, ProjectId, Session, Thread, ThreadState, tilde},
     settings::{ActivityMode, FollowUpMode, SaveMode, Settings, ThreadSort},
-    theme::{Palette, mono, palette},
+    theme::{MonoText, Palette, mono, palette},
 };
 use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
@@ -109,6 +116,11 @@ actions!(
         OpenFound,
         FoundUp,
         FoundDown,
+        OpenLauncher,
+        CloseLauncher,
+        LauncherUp,
+        LauncherDown,
+        LauncherPick,
         Save,
     ]
 );
@@ -137,6 +149,11 @@ pub enum TabKind {
     Plan,
     /// The commit message in a full-size editor, for the checkout the Changes page shows.
     CommitMessage,
+    /// One file's change in a commit, from the commit graph: the repository's
+    /// root, the commit, and the file's path in it.
+    CommitDiff(PathBuf, String, PathBuf),
+    /// A subagent's transcript, by the id of the current thread's call that started it.
+    Subagent(String),
 }
 
 pub struct Tab {
@@ -209,21 +226,6 @@ pub struct Entry {
     pub ignored: bool,
 }
 
-/// A chip in the composer: a file, folder, symbol or snippet.
-#[derive(Clone, Debug, PartialEq)]
-struct FileMention {
-    label: String,
-    /// What the agent receives in the mention's place: a path, or a snippet.
-    sent: String,
-    /// A one-line reference kept in the transcript's chip.
-    reference: String,
-    /// The icon drawn in the chip, by kind of file.
-    icon: SharedString,
-    /// A picture to show while the chip is hovered: an image file, or a
-    /// page annotation's screenshot.
-    image: Option<PathBuf>,
-}
-
 /// Folders that are never worth walking into.
 const SKIPPED: &[&str] = &[".git", ".DS_Store", "node_modules", "target"];
 /// Agent processes kept running at once. Past this, the least recently shown
@@ -275,6 +277,8 @@ pub struct Workspace {
     cursor_line: HashMap<panes::LineSource, usize>,
     /// Blame for each diff pane's two sides, read in the background.
     diff_blame: RefCell<HashMap<panes::LineSource, panes::DiffBlame>>,
+    /// Each diff pane's rows and syntax, worked out in the background.
+    diff_models: RefCell<HashMap<panes::LineSource, panes::DiffModel>>,
     /// Each repository's commit graph, by root, once its tab has been opened.
     histories: HashMap<PathBuf, history::History>,
     /// The card over a hovered blame note.
@@ -294,24 +298,30 @@ pub struct Workspace {
     browsers: browser::Browsers,
     /// Each project's prototyping canvases, by its folder, re-read as agents make them.
     prototypes: HashMap<Option<PathBuf>, Vec<browser::CanvasEntry>>,
+    /// Dev servers each thread's agent started, by thread id, read while the Context panel shows.
+    thread_servers: HashMap<usize, Vec<dev_servers::DevServer>>,
     /// The browser tab each thread's agent works in, by thread id.
     agent_browsers: HashMap<usize, usize>,
     /// Projects not showing, by index, as they were left.
-    views: HashMap<usize, ProjectView>,
+    views: HashMap<ProjectId, ProjectView>,
     thread_search: Entity<InputState>,
     /// The find bar over the transcript (⌘ F), and whether it's showing.
     thread_find: Entity<InputState>,
     thread_find_open: bool,
+    /// What had focus before ⌘K or a find bar opened, to give it back on close.
+    return_focus: Option<FocusHandle>,
     /// The search box atop the Files page (⌘ ⇧ O), and whether it's showing.
     file_find: Entity<InputState>,
     file_find_open: bool,
     /// The file picked among those found, and the list's scroll.
     file_find_selected: usize,
     file_find_scroll: ScrollHandle,
+    /// The ⌘ K panel.
+    launcher: launcher::Launcher,
     /// What the last content search found, once it's done.
     thread_hits: Option<search::Results>,
     /// The search under way: for which project and query.
-    thread_searching: Option<(usize, String, Task<()>)>,
+    thread_searching: Option<(ProjectId, String, Task<()>)>,
     /// The message being written, its files and snippets as chips.
     composer: Entity<composer::Composer>,
     command_index: usize,
@@ -324,6 +334,7 @@ pub struct Workspace {
     /// Empty the composer on the next render, outside the action that sent it.
     clear_composer: bool,
     transcript: ScrollHandle,
+    subagent_scroll: ScrollHandle,
     /// Keep the transcript pinned to its end as output streams in. Scrolling up
     /// lets go; scrolling back to the end, sending, or switching threads takes hold again.
     follow: bool,
@@ -337,11 +348,24 @@ pub struct Workspace {
     /// The popover's corner that sits at `popup_position`: menus low in the window open upward.
     popup_corner: Corner,
     popup_anchor: Option<&'static str>,
+    /// When the popover opened, and the point on its trigger its drop grows from.
+    popup_opened: Instant,
+    popup_from: Point<Pixels>,
+    /// Where the open popover settled, for its drop to close from.
+    popup_settled: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// A popover's drop running back into its trigger.
+    popup_closing: Option<bubble::Closing>,
     /// The trigger whose menu a mouse-down just closed, so its click doesn't reopen it.
     dismissed: Option<(&'static str, Instant)>,
     /// Where each popover trigger was last painted.
     anchors: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    /// Settings, in a window of its own: open (or on its way), and its window once up.
+    /// Chat's own repository, when it's one of the projects, and whether a
+    /// build of it is being installed.
+    own_repo: Option<PathBuf>,
+    installing: bool,
     prefs_open: bool,
+    prefs_window: Option<AnyWindowHandle>,
     prefs_focus: FocusHandle,
     /// The settings page showing, the search across them, and the page's scroll.
     prefs_section: preferences::Section,
@@ -369,6 +393,8 @@ pub struct Workspace {
     git_snapshots: HashMap<PathBuf, Result<crate::git::Snapshot, String>>,
     git_diffs: HashMap<(PathBuf, bool), Result<crate::git::Diff, String>>,
     git_refreshing: bool,
+    /// Counts readings of open files from disk; only the latest is shown.
+    lsp_sync_generation: u64,
     /// How long the last refresh took to read; file events wait about that
     /// long again, so a build in an unignored folder can't keep git running nonstop.
     git_refresh_cost: Duration,
@@ -457,6 +483,9 @@ pub struct Workspace {
     discard_armed: Option<bool>,
     /// The commit button amends the last commit instead.
     amend: bool,
+    /// When each repository's remote was last fetched unasked, and whether one is being fetched now.
+    git_fetched: HashMap<PathBuf, std::time::Instant>,
+    git_fetching: bool,
     /// Files of the last commit unticked while amending, to take out of it.
     amend_drop: HashSet<PathBuf>,
     /// The repository the Changes page shows, when a project spans several folders.
@@ -465,6 +494,8 @@ pub struct Workspace {
     selection: select::Shared,
     /// Transcript text quoted into a draft, marked until the chip goes or is sent.
     quote_marks: Vec<select::QuoteMark>,
+    /// The comment box open over a selection, until it's added or let go.
+    comment: Option<comments::PendingComment>,
     /// Lines selected in a file or diff pane.
     line_selection: Option<panes::LineSelection>,
     /// Text selected in a file or diff pane, and which pane it is in.
@@ -484,7 +515,7 @@ pub struct Workspace {
     effort_track: Rc<std::cell::Cell<Bounds<Pixels>>>,
     effort_dragging: bool,
     /// The project being renamed, and the field its new name is typed in.
-    renaming: Option<usize>,
+    renaming: Option<ProjectId>,
     rename_input: Entity<InputState>,
     /// The project being added, while its popover is open: the folders picked so far.
     new_project: Option<Vec<PathBuf>>,
@@ -506,7 +537,7 @@ pub struct Workspace {
     drafts: HashMap<usize, composer::Draft>,
     restore_draft: bool,
     /// A project's commit message and thread search, kept while it isn't showing.
-    project_inputs: HashMap<usize, (String, String)>,
+    project_inputs: HashMap<ProjectId, (String, String)>,
     restore_project_inputs: bool,
     /// Files and symbols to mention with `@`, for the current project.
     mention_index: Option<Rc<mentions::Index>>,
@@ -522,6 +553,11 @@ pub struct Workspace {
     /// While a project is dragged along the rail: which one, and the gap it
     /// would drop into, counted as the index of the project below that gap.
     drop_slot: Option<(usize, usize)>,
+    /// The rail's stale projects, folded into one tile: whether they're shown,
+    /// and whether that's been toggled yet (so a closed fold doesn't animate
+    /// shut when the window first opens).
+    fold_open: bool,
+    fold_toggled: bool,
     /// Where files dragged from Finder over the Files page would land.
     file_drop: Option<FileDrop>,
     /// What the rows under the pointer said on the last drag move, before it's
@@ -561,8 +597,12 @@ pub struct Workspace {
 enum GitRunning {
     Commit,
     Push,
+    Pull,
+    Sync,
+    Fetch,
     Undo,
     Stash,
+    Branch,
     Other,
 }
 
@@ -590,6 +630,7 @@ impl Workspace {
             }
         })
         .detach();
+        let launcher = launcher::Launcher::new(window, cx);
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Find commits"));
         cx.subscribe(&history_search, |s, _, e: &gpui_component::input::InputEvent, cx| match e {
             gpui_component::input::InputEvent::Change => cx.notify(),
@@ -648,6 +689,7 @@ impl Workspace {
             hunks_open: HashMap::new(),
             cursor_line: HashMap::new(),
             diff_blame: RefCell::new(HashMap::new()),
+            diff_models: RefCell::new(HashMap::new()),
             histories: HashMap::new(),
             blame_cards: Default::default(),
             history_search,
@@ -658,14 +700,17 @@ impl Workspace {
             browsers: HashMap::new(),
             agent_browsers: HashMap::new(),
             prototypes: HashMap::new(),
+            thread_servers: HashMap::new(),
             views: HashMap::new(),
             thread_search,
             thread_find,
             thread_find_open: false,
+            return_focus: None,
             file_find,
             file_find_open: false,
             file_find_selected: 0,
             file_find_scroll: ScrollHandle::new(),
+            launcher,
             thread_hits: None,
             thread_searching: None,
             composer,
@@ -679,6 +724,7 @@ impl Workspace {
             commands_dismissed: false,
             clear_composer: false,
             transcript: ScrollHandle::new(),
+            subagent_scroll: ScrollHandle::new(),
             follow: true,
             holding_transcript: None,
             thread_panels: cx.new(|_| ResizableState::default()),
@@ -687,9 +733,16 @@ impl Workspace {
             popup_position: Point::default(),
             popup_corner: Corner::TopLeft,
             popup_anchor: None,
+            popup_opened: Instant::now(),
+            popup_from: Point::default(),
+            popup_settled: Rc::default(),
+            popup_closing: None,
             dismissed: None,
             anchors: Rc::default(),
+            own_repo: None,
+            installing: false,
             prefs_open: false,
+            prefs_window: None,
             prefs_focus: cx.focus_handle(),
             prefs_section: Default::default(),
             prefs_search,
@@ -704,6 +757,7 @@ impl Workspace {
             git_snapshots: HashMap::new(),
             git_diffs: HashMap::new(),
             git_refreshing: false,
+            lsp_sync_generation: 0,
             git_refresh_cost: Duration::ZERO,
             git_queued: false,
             git_watch: None,
@@ -746,10 +800,13 @@ impl Workspace {
             turn_scroll: ScrollHandle::new(),
             discard_armed: None,
             amend: false,
+            git_fetched: HashMap::new(),
+            git_fetching: false,
             amend_drop: HashSet::new(),
             git_repo: None,
             selection: Rc::default(),
             quote_marks: Vec::new(),
+            comment: None,
             line_selection: None,
             code_text: Rc::default(),
             code_text_source: None,
@@ -782,6 +839,8 @@ impl Workspace {
             mention_dismissed: false,
             sideways: Rc::default(),
             drop_slot: None,
+            fold_open: false,
+            fold_toggled: false,
             file_drop: None,
             file_drop_probe: Rc::default(),
             limits: HashMap::new(),
@@ -824,8 +883,10 @@ impl Workspace {
             workspace.settings.mono_font.as_deref(),
             workspace.settings.ui_font_size,
             workspace.settings.mono_font_size,
+            workspace.settings.mono_font_weight,
             cx,
         );
+        crate::theme::set_editor_font(workspace.settings.editor_font.as_deref(), workspace.settings.editor_font_size, cx);
         syntax::set_indentation(
             workspace.settings.tab_width.unwrap_or(syntax::DEFAULT_TAB_WIDTH),
             workspace.settings.indent_guides.unwrap_or(true),
@@ -833,6 +894,7 @@ impl Workspace {
         // Before any agent starts, so each one is offered the worktree tool.
         workspace.listen_for_worktrees(cx);
         workspace.watch_prototypes(cx);
+        workspace.watch_thread_servers(cx);
         // Reopen where things were left: the project, thread and tabs on show
         // when the app last closed, else the project's latest thread.
         if !workspace.restore_place(cx) {
@@ -846,6 +908,7 @@ impl Workspace {
         workspace.start_git_watch(window, cx);
         workspace.listen_for_notification_clicks(window, cx);
         workspace.remote_init(cx);
+        workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
             // Leaving the window is a change of focus too.
@@ -868,6 +931,8 @@ impl Workspace {
         workspace.observe_command_draft(cx);
         workspace.observe_branch_draft(cx);
         workspace.observe_mention_draft(cx);
+        cx.subscribe_in(&workspace.composer, window, |s, _, e: &composer::ContextMenu, window, cx| s.composer_menu(e.0, window, cx))
+            .detach();
         workspace.composer.update(cx, |s, cx| s.focus(window, cx));
         workspace
     }
@@ -906,12 +971,14 @@ impl Workspace {
             thread: self.current_thread().map(|t| t.id),
             git_repo: self.git_repo.take(),
         };
-        self.views.insert(self.project, leaving);
+        let leaving_id = self.current_project().id;
+        self.views.insert(leaving_id, leaving);
         let inputs = (self.commit_message.read(cx).value().to_string(), self.thread_search.read(cx).value().to_string());
-        self.project_inputs.insert(self.project, inputs);
+        self.project_inputs.insert(leaving_id, inputs);
         self.restore_project_inputs = true;
         self.project = index;
-        let back = self.views.remove(&index);
+        let id = self.current_project().id;
+        let back = self.views.remove(&id);
         let thread = back.as_ref().and_then(|v| v.thread);
         match back {
             Some(view) => {
@@ -959,14 +1026,14 @@ impl Workspace {
     /// thread, once typing pauses.
     fn search_threads(&mut self, cx: &mut Context<Self>) {
         let query = self.thread_search.read(cx).value().trim().to_string();
-        let project = self.project;
+        let project = self.current_project().id;
         if query.is_empty() {
             self.thread_hits = None;
             self.thread_searching = None;
             return;
         }
         // The input also notifies on cursor moves and focus.
-        let same = |p: usize, q: &str| p == project && q == query;
+        let same = |p: ProjectId, q: &str| p == project && q == query;
         if self.thread_hits.as_ref().is_some_and(|r| same(r.project, &r.query))
             || self.thread_searching.as_ref().is_some_and(|(p, q, _)| same(*p, q))
         {
@@ -979,7 +1046,7 @@ impl Workspace {
                 // Threads read in are searched as they are, saved or not; the
                 // rest through the database's index.
                 let Ok(Some((mut docs, db, ids))) = this.update(cx, |s, _| {
-                    let p = s.projects.get(project)?;
+                    let p = s.projects.iter().find(|p| p.id == project)?;
                     let docs: Vec<search::Doc> = p.threads.iter().filter(|t| !t.unloaded).map(search::doc).collect();
                     let ids: HashMap<i64, usize> = p.threads.iter().filter(|t| t.unloaded).filter_map(|t| Some((t.stored?, t.id))).collect();
                     let db = s.store.as_ref().map(|st| (st.path().to_path_buf(), store::search_key(p)));
@@ -1019,6 +1086,22 @@ impl Workspace {
         self.thread_searching = Some((project, query, task));
     }
 
+    /// A subagent tab shows one of the thread's calls; another thread has none of them.
+    fn drop_foreign_subagent_tabs(&mut self) {
+        let Some(t) = self.current_thread() else { return };
+        let blocks = &t.blocks;
+        let keep: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|tab| match &tab.kind {
+                TabKind::Subagent(id) => crate::model::find_subagent(blocks, id).is_some(),
+                _ => true,
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        self.tabs.retain(|_| keep.next().unwrap_or(true));
+    }
+
     fn select_thread(&mut self, index: usize, cx: &mut Context<Self>) {
         self.close_dashboard(cx);
         self.thread_delete_armed = None;
@@ -1032,12 +1115,30 @@ impl Workspace {
             self.restore_draft = true;
         }
         self.thread = index;
-        // A saved thread's blocks are read in when it's first shown.
-        if let (Some(store), Some(t)) = (&self.store, self.projects[self.project].threads.get_mut(index)) {
-            store.load_blocks(t);
+        // A saved thread's blocks are read in when it's first shown, off the
+        // UI thread: a long thread took a moment to read and decode.
+        let reader = self.store.as_ref().zip(self.projects[self.project].threads.get(index)).and_then(|(store, t)| store.blocks_reader(t));
+        if let (Some(reader), Some(id)) = (reader, id) {
+            cx.spawn(async move |this, cx| {
+                let Some(loaded) = cx.background_executor().spawn(async move { reader() }).await else { return };
+                this.update(cx, |s, cx| {
+                    let Some(t) = s.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+                    store::fill_blocks(t, loaded);
+                    if s.current_thread().is_some_and(|t| t.id == id) {
+                        s.drop_foreign_subagent_tabs();
+                        s.transcript.scroll_to_bottom();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
         self.selection.borrow_mut().clear();
         self.active = 0;
+        if self.projects[self.project].threads.get(index).is_some_and(|t| !t.unloaded) {
+            self.drop_foreign_subagent_tabs();
+        }
         self.follow = true;
         self.transcript.scroll_to_bottom();
         if let Some(t) = self.current_thread_mut() {
@@ -1245,6 +1346,8 @@ impl Workspace {
         if self.projects.get(project).is_none_or(|p| p.path.is_none()) {
             return;
         }
+        // The panel doesn't block the rail, which may change while it's up.
+        let project = self.projects[project].id;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1256,7 +1359,7 @@ impl Workspace {
                 return;
             };
             let _ = this.update(cx, |s, cx| {
-                let p = &mut s.projects[project];
+                let Some(p) = s.projects.iter_mut().find(|p| p.id == project) else { return };
                 for path in paths {
                     if !p.roots().contains(&path) {
                         p.folders.push(path);
@@ -1284,11 +1387,17 @@ impl Workspace {
             return;
         };
         let message = format!("Remove “{}”?", project.name);
+        // The prompt doesn't block the rail, which may change while it's up.
+        let id = project.id;
         let detail = "Its folders stay on disk, and its threads are kept: add the folder again to get them back. Agents and terminals running in it are stopped.";
         let answer = window.prompt(PromptLevel::Warning, &message, Some(detail), &["Remove", "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
-                let _ = this.update(cx, |s, cx| s.remove_project(index, cx));
+                let _ = this.update(cx, |s, cx| {
+                    if let Some(index) = s.projects.iter().position(|p| p.id == id) {
+                        s.remove_project(index, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -1305,25 +1414,25 @@ impl Workspace {
             self.select_project(index - 1, cx);
         }
         let project = self.projects.remove(index);
+        let project_id = project.id;
         let ids: HashSet<usize> = project.threads.iter().map(|t| t.id).collect();
         // Dropping the sessions and the view stops its agents and shells.
         drop(project);
         self.live.retain(|id| !ids.contains(id));
         self.drafts.retain(|id, _| !ids.contains(id));
         self.git_picks.retain(|(thread, _), _| thread.is_none_or(|t| !ids.contains(&t)));
-        self.views.remove(&index);
-        self.project_inputs.remove(&index);
-        // Everything kept by project index after it moves up one.
-        let shift = |i: usize| if i > index { i - 1 } else { i };
-        self.project = shift(self.project);
-        self.renaming = self.renaming.filter(|&i| i != index).map(shift);
+        let gone = project_id;
+        self.views.remove(&gone);
+        self.project_inputs.remove(&gone);
+        if self.project > index {
+            self.project -= 1;
+        }
+        self.renaming = self.renaming.filter(|&id| id != gone);
         self.drop_slot = None;
-        self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (shift(k), v)).collect();
-        self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (shift(k), v)).collect();
-        if self.thread_hits.as_ref().is_some_and(|r| r.project >= index) {
+        if self.thread_hits.as_ref().is_some_and(|r| r.project == gone) {
             self.thread_hits = None;
         }
-        if self.thread_searching.as_ref().is_some_and(|(p, _, _)| *p >= index) {
+        if self.thread_searching.as_ref().is_some_and(|(p, _, _)| *p == gone) {
             self.thread_searching = None;
         }
         self.save_projects();
@@ -1337,17 +1446,14 @@ impl Workspace {
         }
         let project = self.projects.remove(from);
         self.projects.insert(to, project);
-        // Everything kept by project index follows its project.
-        let moved = |i: usize| match i {
+        // The one showing stays showing, wherever it went. Everything else is
+        // kept by project id, so it follows its project.
+        self.project = match self.project {
             i if i == from => to,
             i if from < to && i > from && i <= to => i - 1,
             i if from > to && i >= to && i < from => i + 1,
             i => i,
         };
-        self.project = moved(self.project);
-        self.renaming = self.renaming.map(moved);
-        self.views = std::mem::take(&mut self.views).into_iter().map(|(k, v)| (moved(k), v)).collect();
-        self.project_inputs = std::mem::take(&mut self.project_inputs).into_iter().map(|(k, v)| (moved(k), v)).collect();
         self.save_projects();
         cx.notify();
     }
@@ -1356,7 +1462,7 @@ impl Workspace {
         let Some(name) = self.projects.get(project).filter(|p| p.path.is_some()).map(|p| p.name.clone()) else {
             return;
         };
-        self.renaming = Some(project);
+        self.renaming = Some(self.projects[project].id);
         self.rename_position = position;
         self.rename_input.update(cx, |input, cx| {
             input.set_value(name, window, cx);
@@ -1368,10 +1474,10 @@ impl Workspace {
     }
     /// Keep the typed name (an empty one goes back to the folder's), or drop it.
     fn finish_rename(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.renaming.take() else {
+        let Some(id) = self.renaming.take() else {
             return;
         };
-        if keep && let Some(project) = self.projects.get_mut(index) {
+        if keep && let Some(project) = self.projects.iter_mut().find(|p| p.id == id) {
             let name = self.rename_input.read(cx).value().trim().to_string();
             project.name = match (&project.path, name.is_empty()) {
                 (Some(path), true) => crate::model::folder_name(path),
@@ -1400,7 +1506,8 @@ impl Workspace {
         // Capture the latest choices before clearing the controls for reconnect.
         t.picks = t.current_picks();
         let tool = crate::worktree_tool::socket().map(|s| crate::worktree_tool::args(s, t.id, &roots));
-        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool);
+        let tag = side::thread_tag(t.id);
+        let (commands, mut events, run) = agent::connect(spec, cwd, extra, t.session_id.clone(), t.picks.clone(), tool, Some(tag));
         let driver = cx.background_executor().spawn(run);
         let listener = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -1576,6 +1683,7 @@ impl Workspace {
         }
     }
     fn on_event(&mut self, id: usize, event: Event, cx: &mut Context<Self>) {
+        self.remote_changed(id);
         let seen = self.window_active && self.current_thread().is_some_and(|t| t.id == id);
         let current = self.current_thread().is_some_and(|t| t.id == id);
         let Some(thread) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else {
@@ -1775,207 +1883,6 @@ impl Workspace {
         }
         cx.notify();
     }
-    /// Pick or unpick one choice of a question the agent asked.
-    fn pick(&mut self, ask: u64, field: String, value: String, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_thread_mut() else { return };
-        let id = thread.id;
-        for block in &mut thread.blocks {
-            if let Block::Ask(a) = block
-                && a.id == ask
-                && a.outcome.is_none()
-            {
-                a.toggle(&field, &value);
-            }
-        }
-        self.ask_errors.remove(&(id, ask));
-        cx.notify();
-    }
-    /// Send the answers to a set of questions, or with `skip`, decline them.
-    fn reply(&mut self, ask: u64, skip: bool, cx: &mut Context<Self>) {
-        let Some(id) = self.current_thread().map(|t| t.id) else { return };
-        let typed: HashMap<String, String> = self
-            .ask_inputs
-            .iter()
-            .filter(|((t, a, _), _)| *t == id && *a == ask)
-            .map(|((_, _, field), input)| (field.clone(), input.read(cx).value().to_string()))
-            .collect();
-        let Some(thread) = self.current_thread_mut() else { return };
-        let Some(a) = thread.blocks.iter_mut().find_map(|b| match b {
-            Block::Ask(a) if a.id == ask && a.outcome.is_none() => Some(a),
-            _ => None,
-        }) else {
-            return;
-        };
-        let replies = if skip {
-            None
-        } else {
-            match a.replies(|field| typed.get(field).cloned().unwrap_or_default()) {
-                Ok(replies) => Some(replies),
-                Err(error) => {
-                    self.ask_errors.insert((id, ask), error);
-                    cx.notify();
-                    return;
-                }
-            }
-        };
-        a.outcome = Some(match &replies {
-            Some(replies) => crate::model::AskOutcome::Answered(a.shown(replies)),
-            None => crate::model::AskOutcome::Skipped,
-        });
-        thread.send(Command::Reply { id: ask, replies });
-        if !thread.awaiting_user() && thread.state == ThreadState::Waiting {
-            thread.state = ThreadState::Running;
-        }
-        self.ask_errors.remove(&(id, ask));
-        self.ask_inputs.retain(|(t, a, _), _| !(*t == id && *a == ask));
-        self.save_soon(cx);
-        cx.notify();
-    }
-    /// The showing thread's first unanswered set of questions, which takes keys.
-    fn waiting_ask(&self) -> Option<(usize, &crate::model::Ask)> {
-        let thread = self.current_thread()?;
-        thread.blocks.iter().find_map(|b| match b {
-            Block::Ask(a) if a.outcome.is_none() => Some((thread.id, a)),
-            _ => None,
-        })
-    }
-    /// Where the keys are in the waiting card, made to fit it: question and choice.
-    fn ask_position(&self) -> Option<(usize, u64, usize, usize)> {
-        let (thread, ask) = self.waiting_ask()?;
-        let (question, choice) = match self.ask_cursor {
-            Some((t, a, q, c)) if t == thread && a == ask.id && q < ask.questions.len() => (q, c),
-            _ => (0, 0),
-        };
-        let choice = choice.min(choice_count(&ask.questions[question].kind).saturating_sub(1));
-        Some((thread, ask.id, question, choice))
-    }
-    /// Put the cursor on the question it's at: its picked choice, or its first,
-    /// or for a typed answer, its input.
-    fn ask_cursor_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((thread, id, question, _)) = self.ask_position() else { return };
-        let Some((_, ask)) = self.waiting_ask() else { return };
-        let q = &ask.questions[question];
-        let picked = ask.picks.get(&q.field).and_then(|p| p.first()).cloned();
-        let values = choice_values(&q.kind);
-        let choice = picked.and_then(|p| values.iter().position(|v| *v == p)).unwrap_or(0);
-        let field = q.field.clone();
-        self.ask_cursor = Some((thread, id, question, choice));
-        self.focus_ask_cursor(&field, window, cx);
-    }
-    /// Give the keys to the cursor's question: its input when it's typed, else the card.
-    fn focus_ask_cursor(&mut self, field: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((thread, id, _, _)) = self.ask_cursor else { return };
-        match self.ask_inputs.get(&(thread, id, field.to_string())) {
-            Some(input) => input.update(cx, |i, cx| i.focus(window, cx)),
-            None => self.ask_focus.focus(window),
-        }
-        cx.notify();
-    }
-    /// The question whose input has the keys, if one does.
-    fn ask_input_focused(&self, window: &Window, cx: &App) -> Option<usize> {
-        let (thread, ask) = self.waiting_ask()?;
-        ask.questions.iter().position(|q| {
-            self.ask_inputs.get(&(thread, ask.id, q.field.clone())).is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
-        })
-    }
-    /// Arrows: the next or previous choice, on into the questions around it.
-    fn ask_step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        // Arrows inside a typed answer stay the input's.
-        if !self.ask_focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
-        let Some((thread, id, question, choice)) = self.ask_position() else { return };
-        let Some((_, ask)) = self.waiting_ask() else { return };
-        // Every place the cursor can be, in order: each choice, and each input.
-        let places: Vec<(usize, usize)> = ask
-            .questions
-            .iter()
-            .enumerate()
-            .flat_map(|(q, question)| (0..choice_count(&question.kind).max(1)).map(move |c| (q, c)))
-            .collect();
-        let at = places.iter().position(|p| *p == (question, choice)).unwrap_or(0);
-        let to = if down { (at + 1).min(places.len() - 1) } else { at.saturating_sub(1) };
-        let (question, choice) = places[to];
-        let field = ask.questions[question].field.clone();
-        self.ask_cursor = Some((thread, id, question, choice));
-        self.focus_ask_cursor(&field, window, cx);
-    }
-    /// Tab: the next or previous question.
-    fn ask_jump(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((thread, id, question, _)) = self.ask_position() else { return };
-        let count = self.waiting_ask().map_or(0, |(_, a)| a.questions.len());
-        let question = self.ask_input_focused(window, cx).unwrap_or(question);
-        let next = if forward { (question + 1) % count } else { (question + count - 1) % count };
-        self.ask_cursor = Some((thread, id, next, 0));
-        self.ask_cursor_start(window, cx);
-    }
-    /// Space or Enter: pick the choice under the cursor.
-    fn ask_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ask_focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
-        let Some((_, id, question, choice)) = self.ask_position() else { return };
-        let Some((_, ask)) = self.waiting_ask() else { return };
-        let q = &ask.questions[question];
-        let Some(value) = choice_values(&q.kind).get(choice).cloned() else { return };
-        let field = q.field.clone();
-        self.pick(id, field, value, cx);
-    }
-    /// ⌘ Enter or Escape: send the answers, or skip; then back to the composer.
-    fn ask_finish(&mut self, skip: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, id, _, _)) = self.ask_position() else { return };
-        self.reply(id, skip, cx);
-        if self.waiting_ask().is_none_or(|(_, a)| a.id != id) {
-            self.ask_cursor = None;
-            match self.waiting_ask().map(|(t, a)| (t, a.id)) {
-                Some((thread, next)) => {
-                    self.ask_cursor = Some((thread, next, 0, 0));
-                    self.ask_cursor_start(window, cx);
-                }
-                None => self.composer.update(cx, |c, cx| c.focus(window, cx)),
-            }
-        }
-    }
-    /// Give each text field of the showing thread's waiting questions an input,
-    /// and let go of those whose questions are settled.
-    fn prepare_ask_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.current_thread() else { return };
-        let id = thread.id;
-        let mut wanted = Vec::new();
-        for block in &thread.blocks {
-            if let Block::Ask(a) = block
-                && a.outcome.is_none()
-            {
-                for q in &a.questions {
-                    if matches!(q.kind, agent::QuestionKind::Text | agent::QuestionKind::Number { .. }) {
-                        wanted.push((a.id, q.field.clone(), q.prompt.clone()));
-                    }
-                }
-            }
-        }
-        self.ask_inputs.retain(|(t, a, f), _| *t != id || wanted.iter().any(|(w, g, _)| w == a && g == f));
-        for (ask, field, prompt) in wanted {
-            let key = (id, ask, field);
-            if self.ask_inputs.contains_key(&key) {
-                continue;
-            }
-            let placeholder = prompt.unwrap_or_else(|| "Type an answer…".into());
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-            cx.subscribe_in(&input, window, move |s, _, e: &gpui_component::input::InputEvent, window, cx| {
-                if let gpui_component::input::InputEvent::PressEnter { .. } = e {
-                    s.reply(ask, false, cx);
-                    if s.waiting_ask().is_none_or(|(_, a)| a.id != ask) {
-                        s.ask_cursor = None;
-                        s.composer.update(cx, |c, cx| c.focus(window, cx));
-                    }
-                }
-            })
-            .detach();
-            self.ask_inputs.insert(key, input);
-        }
-    }
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(thread) = self.current_thread() {
             thread.send(Command::Cancel);
@@ -1986,9 +1893,9 @@ impl Workspace {
     /// follow-up according to the saved preference.
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         let draft = self.composer.read(cx).content().trimmed();
-        let title = chat::replace_file_mentions(&draft, chat::Mentions::Names);
-        let shown = chat::replace_file_mentions(&draft, chat::Mentions::Chips);
-        let text = chat::replace_file_mentions(&draft, chat::Mentions::Paths);
+        let title = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Names);
+        let shown = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Chips);
+        let text = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
         // A command used mid-message goes to the front, where agents run it.
         let known: Vec<String> = std::iter::once(crate::canvas::COMMAND.to_string())
             .chain(self.current_thread().into_iter().flat_map(|t| t.commands.iter().map(|(n, _)| n.clone())))
@@ -2093,8 +2000,21 @@ impl Workspace {
             let path = path.clone();
             self.lsp_open(&path, cx);
         }
+        // Show a change at once; the refresh below brings everything else up to date.
+        if let TabKind::GitDiff(path, staged) = &kind
+            && !self.git_diffs.contains_key(&(path.clone(), *staged))
+        {
+            self.load_git_diff(path.clone(), *staged, cx);
+        }
         self.active = match self.tabs.iter().position(|t| t.kind == kind) {
             Some(i) => i,
+            // A terminal starts pinned, at the end of the fixed run after the chat.
+            None if matches!(kind, TabKind::Terminal(_)) => {
+                let at = self.tabs.iter().take_while(|t| t.fixed()).count();
+                self.tabs.insert(at, Tab { id: self.next_tab, kind, pinned: true });
+                self.next_tab += 1;
+                at
+            }
             None => {
                 self.tabs.push(Tab { id: self.next_tab, kind, pinned: false });
                 self.next_tab += 1;
@@ -2449,19 +2369,30 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.popup_window = Some(window.window_handle());
-        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx));
+        let menu = cx.new(|cx| Menu::new(build, search, px(width), window, cx).without_chrome());
         menu.update(cx, |m, cx| m.focus(window, cx));
-        cx.subscribe_in(&menu, window, |s, _, _: &DismissEvent, window, cx| {
+        cx.subscribe_in(&menu, window, |s, menu, _: &DismissEvent, window, cx| {
+            // Only the menu still showing runs back into its trigger.
+            let showing = s.popup.as_ref() == Some(menu);
             s.popup = None;
             s.branch_delete_armed = None;
             s.worktree_remove_armed = None;
+            if let Some(bounds) = s.popup_settled.take().filter(|_| showing) {
+                s.popup_closing = Some(bubble::Closing {
+                    from: s.popup_from,
+                    bounds,
+                    at: Instant::now(),
+                    look: Self::bubble_look(cx),
+                    window: window.window_handle(),
+                });
+            }
             s.dismissed = s.popup_anchor.take().map(|a| (a, Instant::now()));
             // Back to where the menu was opened from.
-            if s.main_window.is_some_and(|main| main != window.window_handle()) {
+            if s.prefs_window == Some(window.window_handle()) {
+                s.prefs_focus.focus(window);
+            } else if s.main_window.is_some_and(|main| main != window.window_handle()) {
                 // A detached file's window: back to its code.
                 s.focus.focus(window);
-            } else if s.prefs_open {
-                s.prefs_focus.focus(window);
             } else if s.renaming.is_some() {
                 // The menu's Rename item has just put the caret in the name field.
             } else if s.dismissed.is_some_and(|(a, _)| a == lsp::LOCATIONS) {
@@ -2489,8 +2420,27 @@ impl Workspace {
                 Corner::BottomRight => b.top_right() - point(px(0.), px(4.)),
             })
             .unwrap_or(fallback);
+        // The drop grows from the trigger's edge that faces the menu.
+        self.popup_from = self
+            .anchors
+            .borrow()
+            .get(anchor)
+            .filter(|_| painted_here)
+            .map(|b| match corner {
+                Corner::TopLeft | Corner::TopRight => point(b.center().x, b.bottom() - px(4.)),
+                Corner::BottomLeft | Corner::BottomRight => point(b.center().x, b.top() + px(4.)),
+            })
+            .unwrap_or(fallback);
+        self.popup_opened = Instant::now();
+        self.popup_settled.set(None);
+        self.popup_closing = None;
         self.popup = Some(menu);
         cx.notify();
+    }
+
+    fn bubble_look(cx: &App) -> bubble::Look {
+        let colors = palette(cx);
+        bubble::Look { surface: rgb(colors.popover).into(), border: rgb(colors.popover_border).into(), dark: colors.dark }
     }
 }
 
@@ -2634,6 +2584,8 @@ impl Render for Workspace {
                 self.ensure_editor(&path, window, cx);
             }
         }
+        // AppKit can strand the keys on the bare window after a page lets them go.
+        browser::reclaim_keys(window);
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
             self.focus.focus(window);
@@ -2672,7 +2624,8 @@ impl Render for Workspace {
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));
         }
         if std::mem::take(&mut self.restore_project_inputs) {
-            let (commit, search) = self.project_inputs.remove(&self.project).unwrap_or_default();
+            let id = self.current_project().id;
+            let (commit, search) = self.project_inputs.remove(&id).unwrap_or_default();
             self.commit_message.update(cx, |s, cx| s.set_value(commit, window, cx));
             self.thread_search.update(cx, |s, cx| s.set_value(search, window, cx));
         }
@@ -2807,9 +2760,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &OpenFound, _, cx| s.open_found(cx)))
             .on_action(cx.listener(|s, _: &FoundUp, _, cx| s.file_find_step(-1, cx)))
             .on_action(cx.listener(|s, _: &FoundDown, _, cx| s.file_find_step(1, cx)))
+            .on_action(cx.listener(|s, _: &OpenLauncher, window, cx| s.open_launcher(window, cx)))
+            .on_action(cx.listener(|s, _: &CloseLauncher, window, cx| s.close_launcher(window, cx)))
+            .on_action(cx.listener(|s, _: &LauncherUp, _, cx| s.launcher_step(-1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherDown, _, cx| s.launcher_step(1, cx)))
+            .on_action(cx.listener(|s, _: &LauncherPick, window, cx| s.launcher_pick(None, window, cx)))
             .on_mouse_move(cx.listener(|s, _: &MouseMoveEvent, window, _| s.pointer_window = Some(window.window_handle())))
             // Letting go of ⌘ takes the link away from the word under the pointer.
             .on_modifiers_changed(cx.listener(|s, e: &ModifiersChangedEvent, _, cx| s.lsp_modifiers(e.modifiers.platform, cx)))
+            // A click is the natural way to get the keys back, so it always does.
+            .capture_any_mouse_down(|_, window, _| browser::reclaim_keys(window))
             // Escape interrupts the agent, as the transcript says it will.
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let key = e.keystroke.key.as_str();
@@ -2895,7 +2855,6 @@ impl Render for Workspace {
                     .child(div().flex_1().min_w_0().child(main)),
             )
             .child(self.status(cx))
-            .when(self.prefs_open, |root| root.child(self.preferences_view(cx)))
             .when_some(self.effort_open.then(|| self.effort_view(cx)).flatten(), |root, view| {
                 let at = self.anchors.borrow().get("effort").map(|b| b.top_right() - point(px(0.), px(6.)));
                 root.child(
@@ -2948,6 +2907,20 @@ impl Render for Workspace {
                 )
             })
             .when_some(self.new_project_view(cx), |root, view| root.child(view))
+            // A comment on code shows where it was asked for: by the pointer, or,
+            // asked from a detached window, above the composer.
+            .when_some(self.comment.as_ref().filter(|c| !c.in_transcript()), |root, pending| {
+                let viewport = window.viewport_size();
+                let (corner, at) = match pending.at() {
+                    Some(at) => (Corner::TopLeft, at + point(px(4.), px(12.))),
+                    None => (Corner::BottomLeft, point((viewport.width - px(340.)) / 2., viewport.height - px(130.))),
+                };
+                root.child(
+                    deferred(anchored().anchor(corner).position(at).snap_to_window_with_margin(px(8.)).child(self.comment_box(pending, cx)))
+                        .with_priority(3),
+                )
+            })
+            .when(self.launcher.open, |root| root.child(deferred(self.launcher_view(window, cx)).with_priority(4)))
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
             .children(self.window_overlays(window.window_handle(), cx))
@@ -3005,20 +2978,6 @@ mod listing_tests {
         assert!(!ignored(&list(Path::new(&loose), false), "x.log"));
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&loose).unwrap();
-    }
-}
-
-/// How many choices a question offers the cursor; none for a typed answer.
-fn choice_count(kind: &agent::QuestionKind) -> usize {
-    choice_values(kind).len()
-}
-
-/// The values of a question's choices, in the order they're drawn.
-fn choice_values(kind: &agent::QuestionKind) -> Vec<String> {
-    match kind {
-        agent::QuestionKind::Single(c) | agent::QuestionKind::Multi(c) => c.iter().map(|c| c.value.clone()).collect(),
-        agent::QuestionKind::Yes => vec!["true".into(), "false".into()],
-        _ => Vec::new(),
     }
 }
 

@@ -239,7 +239,7 @@ impl Workspace {
                 .overflow_y_scroll()
                 .px_3()
                 .py_2()
-                .font_family(mono())
+                .mono_font()
                 .text_size(px(crate::theme::mono_size()))
                 .text_color(rgb(colors.code))
                 .children(f.output.lines().map(|line| div().min_h(px(20.)).child(line.to_string())))

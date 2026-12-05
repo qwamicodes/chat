@@ -1,6 +1,10 @@
 //! Dev servers running for a project: processes listening on a local TCP port
 //! whose working folder is in one of the project's folders, as a browser tab
 //! with nothing open offers them. Read with `lsof`, which macOS has.
+//!
+//! The servers a thread's agent started are found by the tag its agent
+//! carries ([`crate::agent::THREAD_ENV`]), which they inherit: Claude Code
+//! detaches background commands, so their parentage says nothing.
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -10,6 +14,7 @@ use std::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DevServer {
     pub port: u16,
+    pub pid: u32,
     /// The process's name, as `lsof` gives it (`node`, `python3.12`…).
     pub command: String,
     /// The folder it runs in.
@@ -70,7 +75,7 @@ fn match_servers(listening: BTreeMap<u32, (String, Vec<u16>)>, cwds: &BTreeMap<u
         .into_iter()
         .filter_map(|(pid, (command, ports))| {
             let dir = cwds.get(&pid)?;
-            roots.iter().any(|r| dir.starts_with(r)).then(|| ports.into_iter().map(move |port| DevServer { port, command: command.clone(), dir: dir.clone() }))
+            roots.iter().any(|r| dir.starts_with(r)).then(|| ports.into_iter().map(move |port| DevServer { port, pid, command: command.clone(), dir: dir.clone() }))
         })
         .flatten()
         .collect();
@@ -100,6 +105,58 @@ pub(super) fn dev_servers(roots: &[PathBuf]) -> Vec<DevServer> {
     match_servers(listening, &cwds, &roots)
 }
 
+/// The `THREAD_ENV` tag of each process, from `ps -E -ww -o pid=,command=`
+/// output, where the environment follows the command line on each line.
+fn tags(output: &str) -> BTreeMap<u32, String> {
+    let key = format!("{}=", crate::agent::THREAD_ENV);
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            // The last one wins, as the environment comes after anything the command was given.
+            let tag = words.filter_map(|w| w.strip_prefix(key.as_str())).last()?;
+            Some((pid, tag.to_string()))
+        })
+        .collect()
+}
+
+/// Dev servers whose tag starts with `prefix`, by tag. Blocks for a moment:
+/// call it off the main thread.
+pub(super) fn by_thread(prefix: &str) -> BTreeMap<String, Vec<DevServer>> {
+    let mut found: BTreeMap<String, Vec<DevServer>> = BTreeMap::new();
+    let Some(output) = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]) else { return found };
+    let mut listening = listeners(&output);
+    listening.remove(&std::process::id());
+    if listening.is_empty() {
+        return found;
+    }
+    let pids = listening.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let Ok(ps) = Command::new("ps").args(["-E", "-ww", "-o", "pid=,command=", "-p", &pids]).output() else { return found };
+    let tagged: BTreeMap<u32, String> = tags(&String::from_utf8_lossy(&ps.stdout)).into_iter().filter(|(_, t)| t.starts_with(prefix)).collect();
+    if tagged.is_empty() {
+        return found;
+    }
+    let pids = tagged.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let cwds = lsof(&["-a", "-p", &pids, "-d", "cwd", "-F", "pn"]).map(|o| folders(&o)).unwrap_or_default();
+    for (pid, tag) in tagged {
+        let Some((command, ports)) = listening.remove(&pid) else { continue };
+        let dir = cwds.get(&pid).cloned().unwrap_or_default();
+        let servers = found.entry(tag).or_default();
+        servers.extend(ports.into_iter().map(|port| DevServer { port, pid, command: command.clone(), dir: dir.clone() }));
+    }
+    for servers in found.values_mut() {
+        servers.sort_by_key(|s| s.port);
+        servers.dedup_by_key(|s| s.port);
+    }
+    found
+}
+
+/// Ask a server to stop.
+pub(super) fn stop(server: &DevServer) {
+    let _ = Command::new("kill").args(["-TERM", &server.pid.to_string()]).status();
+}
+
 /// Where a server runs, for its button: the folder within the project.
 pub(super) fn place(server: &DevServer, roots: &[PathBuf]) -> String {
     roots
@@ -127,6 +184,37 @@ mod tests {
         let servers = match_servers(listening, &cwds, &[PathBuf::from("/work/app")]);
         assert_eq!(servers.iter().map(|s| (s.port, s.command.as_str())).collect::<Vec<_>>(), [(5173, "node"), (8000, "python3")]);
         assert_eq!(place(&servers[0], &[PathBuf::from("/work/app")]), "app/web");
+    }
+
+    #[test]
+    fn reads_tags() {
+        let found = tags("  100 node vite --port 5173 PATH=/bin CHAT_THREAD=42-7 HOME=/u\n  200 python3 -m http.server HOME=/u\n");
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), [(100, "42-7".to_string())]);
+    }
+
+    #[test]
+    fn finds_a_server_by_its_threads_tag() {
+        let dir = std::env::temp_dir();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let tag = format!("test{}-1", std::process::id());
+        let Ok(mut server) = Command::new("python3")
+            .args(["-m", "http.server", &port.to_string(), "--bind", "127.0.0.1"])
+            .current_dir(&dir)
+            .env(crate::agent::THREAD_ENV, &tag)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return; // No Python here: nothing to run.
+        };
+        let started = std::time::Instant::now();
+        let mut found = BTreeMap::new();
+        while started.elapsed() < std::time::Duration::from_secs(10) && !found.contains_key(&tag) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            found = by_thread(&format!("test{}-", std::process::id()));
+        }
+        let _ = server.kill();
+        assert_eq!(found.get(&tag).map(|s| s.iter().map(|s| s.port).collect::<Vec<_>>()), Some(vec![port]), "{found:?}");
     }
 
     #[test]

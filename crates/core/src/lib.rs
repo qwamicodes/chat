@@ -1,0 +1,21 @@
+//! The app's non-UI half: agents, threads and their storage, settings, git,
+//! language servers. Its own crate so editing the interface doesn't recompile it.
+pub mod agent;
+pub mod canvas;
+pub mod copy;
+pub mod editors;
+pub mod git;
+pub mod git_watch;
+pub mod graph;
+pub mod icons;
+pub mod lsp;
+pub mod missions;
+pub mod model;
+pub mod notify;
+pub mod pasteboard;
+pub mod remote;
+pub mod settings;
+pub mod stats;
+pub mod store;
+pub mod trash;
+pub mod worktree_tool;

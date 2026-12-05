@@ -168,7 +168,7 @@ impl Workspace {
                     let weak = cx.weak_entity();
                     let build: crate::menu::Builder = Rc::new(move |cx: &App| {
                         weak.upgrade()
-                            .and_then(|w| w.read(cx).setting(Role::Model).map(|m| chat::choices(m, weak.clone(), false)))
+                            .and_then(|w| w.read(cx).setting(Role::Model).map(|m| composer_view::choices(m, weak.clone(), false)))
                             .unwrap_or_default()
                     });
                     s.open_popover("model", Point::default(), Corner::BottomRight, 300., None, build, window, cx);

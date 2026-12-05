@@ -1,7 +1,7 @@
 //! The right panel: agent context, Git changes, and the project's files.
 use super::ui::*;
 use super::*;
-use crate::{agent::Step, icons::Glyph, model::Touch};
+use crate::{agent::{Status, Step}, icons::Glyph, model::Touch};
 use gpui_component::{Icon, IconName, Sizable, scroll::ScrollableElement, tooltip::Tooltip};
 
 fn side_glyph(side: Side) -> Icon {
@@ -26,12 +26,15 @@ fn change_mark(colors: Palette, status: u8) -> (char, u32) {
 }
 
 /// Which change a folder shows when it holds several: conflicts first, then
-/// edits, then new files.
+/// edits, deletions, renames, and new files. Every kind ranks apart, so a
+/// folder holding several doesn't flip between them with the map's order.
 fn weight(status: u8) -> u8 {
     match status {
-        b'U' => 3,
+        b'U' => 5,
+        b'D' => 3,
+        b'R' | b'C' => 2,
         b'?' | b'A' => 1,
-        _ => 2,
+        _ => 4,
     }
 }
 
@@ -69,7 +72,52 @@ fn item(colors: Palette, lead: impl IntoElement, name: &str, note: impl IntoElem
         .child(note)
 }
 
+/// How often the Context panel looks again for the thread's dev servers.
+const SERVERS_EVERY: Duration = Duration::from_secs(3);
+
+/// The tag a thread's agent carries, and so whatever it starts: this run of
+/// the app, then the thread. See [`crate::agent::THREAD_ENV`].
+pub(super) fn thread_tag(thread: usize) -> String {
+    format!("{}-{thread}", std::process::id())
+}
+
 impl Workspace {
+    /// Keep the dev servers each thread started current while the Context
+    /// panel shows, where they're listed.
+    pub(super) fn watch_thread_servers(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let prefix = format!("{}-", std::process::id());
+            loop {
+                let Ok(look) = this.read_with(cx, |s, _| s.side_open && s.side == Side::Context) else { break };
+                if look {
+                    let scan = prefix.clone();
+                    let found = cx.background_executor().spawn(async move { dev_servers::by_thread(&scan) }).await;
+                    let found: HashMap<usize, Vec<dev_servers::DevServer>> =
+                        found.into_iter().filter_map(|(tag, servers)| Some((tag.strip_prefix(&prefix)?.parse().ok()?, servers))).collect();
+                    let alive = this.update(cx, |s, cx| {
+                        if s.thread_servers != found {
+                            s.thread_servers = found;
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(SERVERS_EVERY).await;
+            }
+        })
+        .detach();
+    }
+
+    fn stop_dev_server(&mut self, server: &dev_servers::DevServer, cx: &mut Context<Self>) {
+        dev_servers::stop(server);
+        for servers in self.thread_servers.values_mut() {
+            servers.retain(|s| s.pid != server.pid);
+        }
+        cx.notify();
+    }
+
     /// The folders the project spans, each with the branch it has checked out.
     fn folders_section(&self, cx: &mut Context<Self>) -> Option<Div> {
         let colors = palette(cx);
@@ -201,6 +249,40 @@ impl Workspace {
             );
         }
 
+        // Subagents the thread started, newest first; each opens in a tab.
+        let subagents: Vec<_> = crate::model::tools(&thread.blocks).into_iter().filter(|t| t.subagent.is_some()).rev().collect();
+        let working = subagents.iter().filter(|t| t.working()).count();
+        let shown_tab = match self.tabs.get(self.active).map(|t| &t.kind) {
+            Some(TabKind::Subagent(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        let mut subagent_rows = col();
+        for (i, tool) in subagents.iter().take(FILES_SHOWN).enumerate() {
+            let status = if tool.working() { Status::Running } else { tool.status };
+            let kind = tool.subagent.as_ref().and_then(|s| s.kind.clone()).unwrap_or_default();
+            let title = if tool.title.trim().is_empty() { "Subagent".to_string() } else { tool.title.clone() };
+            let id = tool.id.clone();
+            subagent_rows = subagent_rows.child(
+                row()
+                    .id(("context-subagent", i))
+                    .h(px(26.))
+                    .mx_1()
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .when(shown_tab == Some(tool.id.as_str()), |s| s.bg(rgb(colors.hover)))
+                    .child(super::transcript::subagent_mark(colors, status))
+                    .child(one_line(title, 18.).flex_1().min_w_0())
+                    .child(label(colors, kind))
+                    .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::Subagent(id.clone()), cx))),
+            );
+        }
+        if subagents.len() > FILES_SHOWN {
+            subagent_rows = subagent_rows.child(label(colors, format!("{} more", subagents.len() - FILES_SHOWN)).px_3().py_1());
+        }
+
         // What the agent has looked at and changed, newest first.
         let changes = thread.changes();
         let files = thread.files();
@@ -280,6 +362,42 @@ impl Workspace {
                     .on_click(cx.listener(move |s, _, window, cx| s.open_canvas(&dir, window, cx))),
             );
         }
+        // Dev servers the thread's agent started and that are still listening.
+        let servers = self.thread_servers.get(&thread.id).cloned().unwrap_or_default();
+        let roots = project.roots();
+        let mut server_rows = col();
+        for (i, server) in servers.iter().enumerate() {
+            let url = format!("http://localhost:{}", server.port);
+            let group: SharedString = format!("server-{i}").into();
+            let stopping = server.clone();
+            server_rows = server_rows.child(
+                item(
+                    colors,
+                    div().size(px(7.)).mx(px(3.)).rounded_full().bg(rgb(colors.green)),
+                    &format!("localhost:{}", server.port),
+                    row()
+                        .gap_1()
+                        .child(label(colors, format!("{} · {}", server.command, dev_servers::place(server, &roots))))
+                        .child(
+                            div().opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)).child(
+                                icon_button(("stop-server", i), Glyph::Stop, "Stop server")
+                                    .xsmall()
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        cx.stop_propagation();
+                                        s.stop_dev_server(&stopping, cx);
+                                    })),
+                            ),
+                        ),
+                )
+                .id(("context-server", i))
+                .group(group)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(colors.hover)))
+                .on_click(cx.listener(move |s, _, window, cx| {
+                    s.open_browser(Some(url.clone()), window, cx);
+                })),
+            );
+        }
         let folders = self.folders_section(cx);
         col()
             .pb_3()
@@ -300,6 +418,11 @@ impl Workspace {
                 )
                 .child(plan)
             })
+            .when(!subagents.is_empty(), |s| {
+                let title = if working > 0 { format!("Subagents · {working} working") } else { "Subagents".to_string() };
+                s.child(section(colors, title, Some(subagents.len()))).child(subagent_rows)
+            })
+            .when(!servers.is_empty(), |s| s.child(section(colors, "Servers", Some(servers.len()))).child(server_rows))
             .when(!prototypes.is_empty(), |s| s.child(section(colors, "Prototypes", Some(prototypes.len()))).child(prototype_rows))
             .when(!files.is_empty(), |s| s.child(section(colors, "Files", Some(files.len()))).child(file_rows))
             .when(!found.is_empty(), |s| s.child(section(colors, "Instructions", Some(found.len()))).child(instructions))
@@ -343,7 +466,7 @@ impl Workspace {
         }
         // A folder shows the weightiest change anywhere beneath it.
         let inside = |folder: &Path| {
-            changed.iter().filter(|(p, _)| p.starts_with(folder) && p.as_path() != folder).map(|(_, s)| *s).max_by_key(|s| weight(*s))
+            changed.iter().filter(|(p, _)| p.starts_with(folder) && p.as_path() != folder).map(|(_, s)| *s).max_by_key(|s| (weight(*s), *s))
         };
         let mut rows = Vec::new();
         if let [root] = roots.as_slice() {
@@ -418,7 +541,7 @@ impl Workspace {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .text_center()
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_mono(11.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(hue))

@@ -55,13 +55,134 @@ fn bar_button(colors: Palette, id: &'static str, glyph: Option<IconName>, text: 
         .when(!enabled, |s| s.opacity(0.5))
 }
 
+/// The sync button's menu: each step it can take, on its own.
+fn sync_menu(workspace: &Workspace, weak: WeakEntity<Workspace>, _: &App) -> Vec<crate::menu::Entry> {
+    let Some(snapshot) = workspace.git_snapshot() else { return Vec::new() };
+    let free = !workspace.git_busy && snapshot.state.is_none() && snapshot.conflicts() == 0;
+    let tracked = snapshot.upstream.is_some();
+    let (ahead, behind) = (snapshot.ahead, snapshot.behind);
+    let item = |label: &'static str, glyph: gpui_component::Icon, count: usize, enabled: bool, operation: Operation| {
+        let weak = weak.clone();
+        let item = crate::menu::Item::new(label).icon(glyph).disabled(!enabled).on_click(move |_, cx| {
+            let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+        });
+        crate::menu::Entry::Item(if count > 0 { item.detail(count.to_string()) } else { item })
+    };
+    vec![
+        item("Fetch", Glyph::RotateCcw.into(), 0, free, Operation::Fetch),
+        crate::menu::Entry::Separator,
+        item("Pull", IconName::ArrowDown.into(), behind, free && tracked, Operation::Pull { rebase: false }),
+        item("Pull (rebase)", IconName::ArrowDown.into(), behind, free && tracked, Operation::Pull { rebase: true }),
+        item("Push", IconName::ArrowUp.into(), ahead, free && snapshot.can_push(), Operation::Push),
+        crate::menu::Entry::Separator,
+        item("Sync", IconName::ChevronsUpDown.into(), 0, free && tracked, Operation::Sync),
+    ]
+    .into_iter()
+    .chain(snapshot.state.map(|state| {
+        let busy = workspace.git_busy;
+        let label = match state {
+            git::InProgress::Merge => "Abort merge",
+            git::InProgress::Rebase => "Abort rebase",
+            git::InProgress::CherryPick => "Abort cherry-pick",
+            git::InProgress::Revert => "Abort revert",
+        };
+        crate::menu::Entry::Item(crate::menu::Item::new(label).icon(IconName::CircleX).disabled(busy).on_click(move |window, cx| {
+            let _ = weak.update(cx, |s, cx| s.abort_in_progress(state, window, cx));
+        }))
+    }).into_iter().flat_map(|item| [crate::menu::Entry::Separator, item]))
+    .collect()
+}
+
+/// Where a line of a conflicted file sits.
+#[derive(Clone, Copy, PartialEq)]
+enum Region {
+    Plain,
+    Current,
+    Incoming,
+}
+/// A row of the conflict view: a line of the file, one of a conflict's
+/// marker lines, or the actions above a conflict.
+enum ConflictRow {
+    Line { number: usize, text: SharedString, region: Region },
+    Marker { number: usize, text: SharedString, region: Region, note: Option<&'static str> },
+    Actions(usize),
+}
+impl ConflictRow {
+    fn number(&self) -> Option<usize> {
+        match self {
+            ConflictRow::Line { number, .. } | ConflictRow::Marker { number, .. } => Some(*number),
+            ConflictRow::Actions(_) => None,
+        }
+    }
+}
+/// A conflicted file's rows, numbered as its lines are, and its conflicts in order.
+fn conflict_rows(text: &str) -> (Vec<ConflictRow>, Vec<git::ConflictBlock>) {
+    let shown = |line: &str| SharedString::from(line.trim_end_matches(['\n', '\r']).replace('\t', "    "));
+    let (mut rows, mut blocks, mut number) = (Vec::new(), Vec::new(), 0);
+    for piece in git::conflict_pieces(text) {
+        match piece {
+            git::ConflictPiece::Text(plain) => {
+                for l in plain.split_inclusive('\n') {
+                    number += 1;
+                    rows.push(ConflictRow::Line { number, text: shown(l), region: Region::Plain });
+                }
+            }
+            git::ConflictPiece::Block(block) => {
+                rows.push(ConflictRow::Actions(blocks.len()));
+                // The marker lines as they are in the file; a base section (diff3) is passed over.
+                let mut region = Region::Current;
+                for l in block.raw_lines() {
+                    number += 1;
+                    let (text, marker) = (shown(l), l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>") || l.starts_with("|||||||"));
+                    if l.starts_with("|||||||") {
+                        region = Region::Plain;
+                    }
+                    if marker {
+                        let note = if l.starts_with("<<<<<<<") {
+                            Some("(Current Change)")
+                        } else if l.starts_with(">>>>>>>") {
+                            Some("(Incoming Change)")
+                        } else {
+                            None
+                        };
+                        let marked = if l.starts_with(">>>>>>>") { Region::Incoming } else if l.starts_with("<<<<<<<") { Region::Current } else { Region::Plain };
+                        rows.push(ConflictRow::Marker { number, text, region: marked, note });
+                        if l.starts_with("=======") {
+                            region = Region::Incoming;
+                        }
+                    } else if region != Region::Plain {
+                        rows.push(ConflictRow::Line { number, text, region });
+                    }
+                }
+                blocks.push(block);
+            }
+        }
+    }
+    (rows, blocks)
+}
+
 /// What an operation is called when it fails, in a toast and the output tab.
+/// The anchor the branch switcher opens at.
+const BRANCH_SWITCHER: &str = "git-branch-switcher";
+/// The anchor the sync button's menu opens at.
+const SYNC_MENU: &str = "git-sync-menu";
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
 fn operation_name(operation: &Operation) -> &'static str {
     match operation {
         Operation::Stage(_) => "Stage",
         Operation::Unstage(_) => "Unstage",
         Operation::Commit(_) => "Commit",
         Operation::Push => "Push",
+        Operation::Fetch => "Fetch",
+        Operation::Pull { .. } => "Pull",
+        Operation::Sync => "Sync",
+        Operation::TakeSide { .. } => "Resolve",
+        Operation::Abort(_) => "Abort",
+        Operation::Continue(_) => "Continue",
         Operation::Amend { .. } => "Amend",
         Operation::UndoCommit => "Undo commit",
         Operation::Discard { .. } => "Discard",
@@ -69,16 +190,12 @@ fn operation_name(operation: &Operation) -> &'static str {
         Operation::StashPop(_) => "Stash pop",
         Operation::StashApply(_) => "Stash apply",
         Operation::StashDrop(_) => "Stash drop",
-        Operation::Switch(_) | Operation::Track(_) => "Switch branch",
+        Operation::Switch(_) | Operation::SwitchRemote(_) => "Switch branch",
         Operation::CreateBranch(_) => "Create branch",
         Operation::DeleteBranch { .. } => "Delete branch",
         Operation::RemoveWorktree { .. } => "Remove worktree",
-        Operation::Pull { rebase: false } => "Pull",
-        Operation::Pull { rebase: true } => "Pull with rebase",
         Operation::Merge(_) => "Merge",
         Operation::Rebase(_) => "Rebase",
-        Operation::Continue => "Continue",
-        Operation::Abort => "Abort",
     }
 }
 
@@ -221,6 +338,41 @@ impl Workspace {
         self.show_toast(format!("{what} failed"), detail, Some(super::toast::ToastAction::GitOutput(folder)), cx);
     }
 
+    /// A Git command stopped on conflicts: keep what it printed, say so, and
+    /// bring up the Changes page, where they are listed first.
+    fn git_stopped(&mut self, folder: PathBuf, what: &'static str, conflicts: usize, output: String, cx: &mut Context<Self>) {
+        self.git_errors.insert(folder.clone(), super::toast::GitFailure::new(what, output));
+        let detail = format!("{conflicts} file{} to settle, listed under Changes", if conflicts == 1 { "" } else { "s" });
+        self.show_toast(format!("{what} stopped on conflicts"), Some(detail.into()), Some(super::toast::ToastAction::GitOutput(folder)), cx);
+        self.side_open = true;
+        self.side = Side::Changes;
+        self.git_changes_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Fetch the showing repository's remote now and then, unasked, so the
+    /// sync button knows of commits to pull. Failures (offline, no access) pass quietly.
+    pub(super) fn fetch_quietly(&mut self, cx: &mut Context<Self>) {
+        const EVERY: Duration = Duration::from_secs(180);
+        let Some(snapshot) = self.git_snapshot() else { return };
+        if !self.window_active || self.git_busy || self.git_fetching || snapshot.upstream.is_none() || snapshot.state.is_some() {
+            return;
+        }
+        let root = snapshot.root.clone();
+        if self.git_fetched.get(&root).is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        self.git_fetched.insert(root.clone(), std::time::Instant::now());
+        self.git_fetching = true;
+        cx.spawn(async move |this, cx| {
+            let _ = cx.background_executor().spawn(async move { git::fetch_quietly(&root) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.git_fetching = false;
+                s.refresh_git(cx);
+            });
+        })
+        .detach();
+    }
+
     /// The folder whose repository the Changes page shows.
     pub(super) fn git_folder(&self) -> Option<PathBuf> {
         let roots = self.current_project().roots();
@@ -299,6 +451,16 @@ impl Workspace {
             }
         })
         .detach();
+        // A quiet window still learns of new commits on the remote.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(60)).await;
+                if this.update(cx, |s, cx| s.fetch_quietly(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.refresh_git(cx);
     }
     /// Watch the folders showing, and the repositories found in them.
@@ -311,6 +473,54 @@ impl Workspace {
             .collect();
         if let Some(watch) = &mut self.git_watch {
             watch.set(folders, repos);
+        }
+    }
+    /// Read one file's diff straight away from the snapshot already in hand:
+    /// a couple of blob reads, rather than waiting on a whole refresh (status
+    /// of every folder, counts, log, stashes) or one already under way.
+    pub(super) fn load_git_diff(&mut self, path: PathBuf, staged: bool, cx: &mut Context<Self>) {
+        let found = self.git_snapshots.values().filter_map(|s| s.as_ref().ok()).find_map(|s| {
+            let relative = path.strip_prefix(&s.root).ok()?;
+            let entry = s.entries.iter().find(|e| e.path == relative && if staged { e.staged() } else { e.unstaged() })?;
+            Some((s.root.clone(), entry.clone()))
+        });
+        // Not in the last snapshot: the refresh that follows settles it.
+        let Some((root, entry)) = found else { return };
+        cx.spawn(async move |this, cx| {
+            let diff = cx.background_executor().spawn(async move { git::diff(&root, &entry, staged) }).await;
+            let _ = this.update(cx, |s, cx| {
+                // A refresh may have landed a newer reading meanwhile.
+                s.git_diffs.entry((path, staged)).or_insert(diff);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// A change tab follows its file across when it is staged or unstaged whole:
+    /// a tab on a side with nothing left turns to the other side, if that one
+    /// has the change and isn't open in a tab of its own already.
+    fn follow_git_diffs(&mut self, cx: &mut Context<Self>) {
+        let has = |s: &Self, path: &Path, staged: bool| {
+            s.git_snapshots.values().filter_map(|s| s.as_ref().ok()).find(|s| path.starts_with(&s.root)).map(|snapshot| {
+                let relative = path.strip_prefix(&snapshot.root).unwrap_or(path);
+                snapshot.entries.iter().any(|e| e.path == relative && if staged { e.staged() } else { e.unstaged() })
+            })
+        };
+        for i in 0..self.tabs.len() {
+            let TabKind::GitDiff(path, staged) = self.tabs[i].kind.clone() else { continue };
+            // Unknown until the file's repository has been read.
+            if has(self, &path, staged) != Some(false) || has(self, &path, !staged) != Some(true) {
+                continue;
+            }
+            let flipped = TabKind::GitDiff(path.clone(), !staged);
+            if self.tabs.iter().any(|t| t.kind == flipped) {
+                continue;
+            }
+            self.tabs[i].kind = flipped;
+            self.git_diffs.remove(&(path.clone(), staged));
+            if !self.git_diffs.contains_key(&(path.clone(), !staged)) {
+                self.load_git_diff(path, !staged, cx);
+            }
         }
     }
     /// Read every folder of the project again (each shows its branch), and the
@@ -381,6 +591,7 @@ impl Workspace {
                     s.git_diff_sides.insert(key.clone(), shown);
                     s.git_diffs.insert(key, diff);
                 }
+                s.follow_git_diffs(cx);
                 s.sync_git_watch();
                 // The same events add and remove files in the Files page.
                 s.refresh_listings(cx);
@@ -393,6 +604,7 @@ impl Workspace {
                 if s.git_queued {
                     s.refresh_git(cx);
                 }
+                s.fetch_quietly(cx);
                 cx.notify();
             });
         })
@@ -412,8 +624,12 @@ impl Workspace {
         self.git_running = Some(match &operation {
             Operation::Commit(_) | Operation::Amend { .. } => GitRunning::Commit,
             Operation::Push => GitRunning::Push,
+            Operation::Pull { .. } => GitRunning::Pull,
+            Operation::Sync => GitRunning::Sync,
+            Operation::Fetch => GitRunning::Fetch,
             Operation::UndoCommit => GitRunning::Undo,
             Operation::Stash { .. } | Operation::StashPop(_) | Operation::StashApply(_) | Operation::StashDrop(_) => GitRunning::Stash,
+            Operation::Switch(_) | Operation::SwitchRemote(_) | Operation::CreateBranch(_) => GitRunning::Branch,
             _ => GitRunning::Other,
         });
         self.stash_drop_armed = None;
@@ -438,6 +654,8 @@ impl Workspace {
             Operation::RemoveWorktree { branch: Some(name), .. } => Some(name.clone()),
             _ => None,
         };
+        // These stop partway when both sides changed the same lines: not a failure, but work to do.
+        let stops = matches!(operation, Operation::Pull { .. } | Operation::Sync | Operation::Continue(_) | Operation::StashPop(_) | Operation::StashApply(_));
         let committed = match &operation {
             Operation::Commit(message) | Operation::Amend { message, .. } => Some(message.clone()),
             _ => None,
@@ -447,12 +665,20 @@ impl Workspace {
             .then(|| self.git_snapshot().and_then(|s| s.last_commit.as_ref()).map(|c| c.message.clone()))
             .flatten();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { git::operate(&root, operation) }).await;
+            let (result, conflicts) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = git::operate(&root, operation);
+                    let conflicts = if stops && result.is_err() { git::conflicted(&root) } else { 0 };
+                    (result, conflicts)
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 s.git_busy = false;
                 s.git_running = None;
                 s.git_revision += 1;
                 match result {
+                    Err(error) if conflicts > 0 => s.git_stopped(folder, what, conflicts, error, cx),
                     Err(error) => {
                         if let Some(name) = deleting.filter(|_| error.contains("not fully merged")) {
                             s.branch_delete_armed = Some((name, true));
@@ -578,7 +804,7 @@ impl Workspace {
     /// switches it, as in Zed: local branches (each deletable), remote ones to
     /// track, or a new one named in the search field. It acts on the checkout
     /// the Changes page shows.
-    pub(super) fn branch_switcher(&self, trigger: impl Fn(String) -> Stateful<Div>, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn composer_branch_picker(&self, trigger: impl Fn(String) -> Stateful<Div>, cx: &mut Context<Self>) -> Option<Div> {
         let snapshot = self.git_snapshot()?;
         let trigger = trigger(snapshot.branch.clone());
         Some(self.popover_trigger("branch", trigger, Corner::BottomLeft, 300., Some("Switch or create a branch…"), |s, weak, _| {
@@ -595,7 +821,7 @@ impl Workspace {
                     let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
                 }
             };
-            for name in &snapshot.branches {
+            for name in &snapshot.local_branches {
                 let current = *name == snapshot.branch;
                 // Git won't switch to or delete a branch another worktree has out.
                 let elsewhere = (!current)
@@ -638,11 +864,16 @@ impl Workspace {
                 }
                 entries.push(crate::menu::Entry::Item(item));
             }
-            if !snapshot.remote_branches.is_empty() {
+            let remote_only: Vec<&String> = snapshot
+                .remote_branches
+                .iter()
+                .filter(|r| r.split_once('/').is_some_and(|(_, name)| !snapshot.local_branches.iter().any(|l| l == name)))
+                .collect();
+            if !remote_only.is_empty() {
                 entries.push(crate::menu::Entry::Label("Remote".into()));
-                for remote in &snapshot.remote_branches {
+                for remote in remote_only {
                     entries.push(crate::menu::Entry::Item(
-                        crate::menu::Item::new(remote.clone()).icon(Glyph::Branch).disabled(blocked).on_click(run(Operation::Track(remote.clone()))),
+                        crate::menu::Item::new(remote.clone()).icon(Glyph::Branch).disabled(blocked).on_click(run(Operation::SwitchRemote(remote.clone()))),
                     ));
                 }
             }
@@ -692,21 +923,30 @@ impl Workspace {
                 }
             }
             let create = weak.clone();
-            entries.push(crate::menu::Entry::Item(
-                crate::menu::Item::from_query("Create branch", move |name, _, cx| {
-                    let _ = create.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name), cx));
-                })
-                .icon(IconName::Plus)
-                .disabled(blocked),
-            ));
+            entries.push(crate::menu::Entry::Query(std::rc::Rc::new(move |typed: &str| {
+                let (create, name) = (create.clone(), typed.to_string());
+                Some(
+                    crate::menu::Item::new(format!("Create branch \u{201c}{typed}\u{201d}"))
+                        .icon(IconName::Plus)
+                        .disabled(blocked)
+                        .on_click(move |_, cx| {
+                            let _ = create.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name.clone()), cx));
+                        }),
+                )
+            })));
             let weak = weak.clone();
-            entries.push(crate::menu::Entry::Item(
-                crate::menu::Item::from_query("New thread in worktree", move |name, _, cx| {
-                    let _ = weak.update(cx, |s, cx| s.create_worktree(name, cx));
-                })
-                .icon(Glyph::Worktree)
-                .disabled(s.git_busy),
-            ));
+            let busy = s.git_busy;
+            entries.push(crate::menu::Entry::Query(std::rc::Rc::new(move |typed: &str| {
+                let (weak, name) = (weak.clone(), typed.to_string());
+                Some(
+                    crate::menu::Item::new(format!("New thread in worktree \u{201c}{typed}\u{201d}"))
+                        .icon(Glyph::Worktree)
+                        .disabled(busy)
+                        .on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.create_worktree(name.clone(), cx));
+                        }),
+                )
+            })));
             entries
         }, cx))
     }
@@ -751,7 +991,7 @@ impl Workspace {
         }
         let root = snapshot.root.clone();
         let main = snapshot.worktrees.first().map(|w| w.path.clone()).unwrap_or_else(|| root.clone());
-        let create = !snapshot.branches.contains(&name);
+        let create = !snapshot.local_branches.contains(&name);
         let Some(path) = git::worktree_path(&main, &name) else { return };
         self.git_busy = true;
         self.git_running = Some(GitRunning::Other);
@@ -910,7 +1150,7 @@ impl Workspace {
             ];
             // Every branch but the one checked out, local first, then remote.
             let others: Vec<String> = snapshot
-                .branches
+                .local_branches
                 .iter()
                 .filter(|b| **b != snapshot.branch)
                 .chain(&snapshot.remote_branches)
@@ -942,53 +1182,6 @@ impl Workspace {
             ));
             entries
         }, cx)
-    }
-
-    /// Over the Changes page during a merge or rebase stopped on conflicts:
-    /// what's going on, and going on with it or giving it up.
-    fn progress_banner(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Option<Div> {
-        let progress = snapshot.progress?;
-        let what = match progress {
-            git::Progress::Merge => "Merging",
-            git::Progress::Rebase => "Rebasing",
-        };
-        let busy = self.git_busy;
-        Some(
-            row()
-                .flex_shrink_0()
-                .mx_2()
-                .my_2()
-                .p_2()
-                .gap_2()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(colors.amber))
-                .bg(rgb(colors.hover))
-                .child(icon(IconName::TriangleAlert).size(px(13.)).flex_shrink_0().text_color(rgb(colors.amber)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(crate::theme::scaled_ui(12.5)))
-                        .child(format!("{what}: resolve the conflicts and stage them, then continue.")),
-                )
-                .child(
-                    Button::new("progress-abort")
-                        .xsmall()
-                        .ghost()
-                        .label("Abort")
-                        .tooltip("Give it up and go back to how things were")
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Abort, cx))),
-                )
-                .child(
-                    Button::new("progress-continue")
-                        .xsmall()
-                        .label("Continue")
-                        .disabled(busy)
-                        .on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Continue, cx))),
-                ),
-        )
     }
 
     fn worktree_picker(&self, colors: Palette, folder: &Path, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
@@ -1140,7 +1333,7 @@ impl Workspace {
                             .w(px(12.))
                             .flex_shrink_0()
                             .text_center()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::scaled_mono(11.)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(status_color(colors, file.status)))
@@ -1235,6 +1428,100 @@ impl Workspace {
             vec![crate::menu::Entry::Item(item)]
         });
         self.diff_menu_with(path, position, Some(extra), window, cx);
+    }
+
+    /// The branch checked out, which opens a list to switch to another: a
+    /// local one, a remote one (checked out as a new local branch tracking
+    /// it), or a new one named from the search text.
+    fn branch_switcher(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        let enabled = !self.git_busy;
+        let switching = self.git_running == Some(GitRunning::Branch);
+        let trigger = div()
+            .id(BRANCH_SWITCHER)
+            .debug_selector(|| BRANCH_SWITCHER.into())
+            .min_w_0()
+            .flex_shrink()
+            .rounded(px(4.))
+            .child(
+                branch_chip(colors, if switching { "Switching…".to_string() } else { snapshot.branch.clone() })
+                    .flex_shrink()
+                    .child(icon(IconName::ChevronDown).size(px(11.)).flex_shrink_0()),
+            )
+            .when(!self.popover_open(BRANCH_SWITCHER), |s| {
+                s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Switch branch").build(window, cx))
+            })
+            .map(|s| if enabled { s.cursor_pointer().hover(|s| s.opacity(0.8)) } else { s.opacity(0.5) });
+        if !enabled {
+            return div().min_w_0().child(trigger);
+        }
+        let root = snapshot.root.clone();
+        self.popover_trigger(BRANCH_SWITCHER, trigger, Corner::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
+            use crate::menu::{Entry, Item};
+            let Some(snapshot) = s.git_snapshot().filter(|snap| snap.root == root) else { return vec![] };
+            let act = |operation: Operation| {
+                let weak = weak.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |s, cx| s.git_operation(operation.clone(), cx));
+                }
+            };
+            // A branch checked out in another worktree can't be checked out here too.
+            let elsewhere: HashSet<String> = snapshot
+                .worktrees
+                .iter()
+                .filter(|w| w.path != snapshot.root)
+                .filter_map(|w| w.branch.clone())
+                .collect();
+            let local = snapshot.local_branches.clone();
+            let create = {
+                let (weak, local) = (weak.clone(), local.clone());
+                Entry::Query(Rc::new(move |typed: &str| {
+                    let name = typed.trim().to_string();
+                    let item = Item::new(format!("Create branch \"{name}\"")).icon(IconName::Plus);
+                    Some(if local.contains(&name) {
+                        item.description("A branch with this name already exists").disabled(true)
+                    } else if !git::valid_branch_name(&name) {
+                        item.description("Not a valid branch name").disabled(true)
+                    } else {
+                        let weak = weak.clone();
+                        item.description("From the current commit, keeping your changes").on_click(move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.git_operation(Operation::CreateBranch(name.clone()), cx));
+                        })
+                    })
+                }))
+            };
+            let mut out = vec![create];
+            if !local.is_empty() {
+                out.push(Entry::Label("Local".into()));
+                for b in &local {
+                    let current = *b == snapshot.branch;
+                    let mut item = Item::new(b.clone()).icon(Glyph::Branch).checked(current);
+                    if elsewhere.contains(b) {
+                        item = item.detail("other worktree").disabled(true);
+                    } else if !current {
+                        item = item.on_click(act(Operation::Switch(b.clone())));
+                    }
+                    out.push(Entry::Item(item));
+                }
+            }
+            // Remote branches with a local one of the same name are reached through it.
+            let remote: Vec<&String> = snapshot
+                .remote_branches
+                .iter()
+                .filter(|r| r.split_once('/').is_none_or(|(_, name)| !local.iter().any(|l| l == name)))
+                .collect();
+            if !remote.is_empty() {
+                out.push(Entry::Label("Remote".into()));
+                for r in remote {
+                    out.push(Entry::Item(
+                        Item::new(r.clone())
+                            .icon(Glyph::Branch)
+                            
+                            .on_click(act(Operation::SwitchRemote(r.clone()))),
+                    ));
+                }
+            }
+            out
+        }, cx)
     }
 
     /// Puts changes aside: all of them, untracked files included, or only what is staged.
@@ -1373,6 +1660,285 @@ impl Workspace {
         Some(section)
     }
 
+    /// The push button, which turns to what the branch needs: Pull when the
+    /// upstream has commits it lacks, Sync when each has some the other
+    /// lacks, else Push. The arrow beside it offers each step on its own.
+    fn sync_button(&self, colors: Palette, snapshot: &git::Snapshot, cx: &mut Context<Self>) -> Div {
+        // A merge or rebase under way is settled before anything else moves.
+        let settled = snapshot.state.is_none() && snapshot.conflicts() == 0;
+        let free = !self.git_busy && settled;
+        let (ahead, behind) = (snapshot.ahead, snapshot.behind);
+        let upstream = snapshot.upstream.clone().unwrap_or_default();
+        // The word, then the counts, set smaller and quieter beside it.
+        let (glyph, (text, count), tip, operation, enabled): (IconName, (&str, Option<String>), String, Operation, bool) = if snapshot.can_pull() && ahead > 0 {
+            (
+                IconName::ChevronsUpDown,
+                ("Sync", Some(format!("{behind}↓ {ahead}↑"))),
+                format!("Pull {behind} commit{} from {upstream}, then push {ahead}", plural(behind)),
+                Operation::Sync,
+                free,
+            )
+        } else if snapshot.can_pull() {
+            (IconName::ArrowDown, ("Pull", Some(behind.to_string())), format!("Pull {behind} commit{} from {upstream}", plural(behind)), Operation::Pull { rebase: false }, free)
+        } else {
+            let tip = match (&snapshot.upstream, ahead) {
+                _ if snapshot.last_commit.is_none() => "Nothing to push yet".to_string(),
+                (None, _) => "Push this branch and track it on the remote".to_string(),
+                (Some(up), 0) => format!("Up to date with {up}"),
+                (Some(up), n) => format!("Push {n} commit{} to {up}", plural(n)),
+            };
+            let text = ("Push", (snapshot.upstream.is_some() && ahead > 0).then(|| ahead.to_string()));
+            (IconName::ArrowUp, text, tip, Operation::Push, free && snapshot.can_push())
+        };
+        let (text, count) = match self.git_running {
+            Some(GitRunning::Push) => ("Pushing…", None),
+            Some(GitRunning::Pull) => ("Pulling…", None),
+            Some(GitRunning::Sync) => ("Syncing…", None),
+            Some(GitRunning::Fetch) => ("Fetching…", None),
+            _ => (text, count),
+        };
+        let tip: SharedString = if settled { tip.into() } else { "Settle what is under way first".into() };
+        let press = |s: Stateful<Div>| s.cursor_pointer().hover(|s| s.bg(rgb(colors.popover_hover))).active(|s| s.bg(rgb(colors.border)));
+        let main = row()
+            .id("push")
+            .debug_selector(|| "git-sync".into())
+            .h(px(22.))
+            .pl(px(9.))
+            .pr(px(8.))
+            .gap(px(5.))
+            .child(icon(glyph).size(px(13.)).text_color(rgb(colors.muted)))
+            .child(text)
+            .when_some(count, |s, count| s.child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.muted)).child(count)))
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            .map(|s| if enabled { press(s).on_click(cx.listener(move |s, _, _, cx| s.git_operation(operation.clone(), cx))) } else { s.opacity(0.5) });
+        let more = press(row().id("sync-more").debug_selector(|| SYNC_MENU.into()).h(px(22.)).w(px(20.)).justify_center())
+            .child(icon(IconName::ChevronDown).size(px(11.)).text_color(rgb(colors.muted)))
+            .when(!self.popover_open(SYNC_MENU), |s| s.tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Fetch, pull, push or sync").build(window, cx)));
+        let menu = self.popover_trigger(SYNC_MENU, more, Corner::BottomLeft, 180., None, sync_menu, cx);
+        row()
+            .h(px(24.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(colors.popover_border))
+            .bg(rgb(colors.hover))
+            .shadow_xs()
+            .overflow_hidden()
+            .text_size(px(crate::theme::scaled_ui(12.5)))
+            .text_color(rgb(colors.text))
+            .child(main)
+            .child(div().w(px(1.)).h(px(22.)).flex_shrink_0().bg(rgb(colors.popover_border)))
+            .child(menu)
+    }
+
+    /// Give up a merge or rebase under way, once asked: what was settled so far goes.
+    fn abort_in_progress(&mut self, state: git::InProgress, window: &mut Window, cx: &mut Context<Self>) {
+        let message = format!("Abort the {}?", state.name());
+        let answer = window.prompt(PromptLevel::Warning, &message, Some("Everything goes back to how it was before it started, conflicts settled so far included."), &["Abort", "Cancel"], cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |s, cx| s.git_operation(Operation::Abort(state), cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Settle a conflicted file whole: with one side of it, or (`None`) as it
+    /// stands in the working tree, which stages it.
+    pub(super) fn settle_file(&mut self, path: &Path, side: Option<git::Side>, cx: &mut Context<Self>) {
+        let Some(relative) = self.git_snapshot().and_then(|s| path.strip_prefix(&s.root).ok()).map(Path::to_path_buf) else { return };
+        let operation = match side {
+            Some(side) => Operation::TakeSide { paths: vec![relative], side },
+            None => Operation::Stage(vec![relative]),
+        };
+        self.git_operation(operation, cx);
+    }
+
+    /// Settle one conflict in a file with a side of it, or both.
+    pub(super) fn settle_conflict(&mut self, path: PathBuf, index: usize, block: git::ConflictBlock, take: git::Take, cx: &mut Context<Self>) {
+        let file = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { git::resolve_conflict_in(&file, index, &block, take) }).await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(text) => {
+                        s.git_diffs.insert((path, false), Ok(git::Diff::Conflict { text: Some(text) }));
+                    }
+                    Err(error) => {
+                        let folder = s.git_tree().unwrap_or(path);
+                        s.git_failed(folder, "Resolve", error, cx);
+                    }
+                }
+                s.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put a request to resolve the conflicts in the composer, the files as
+    /// chips, for the agent to be sent on its way or told more first.
+    fn resolve_with_agent(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.git_snapshot() else { return };
+        let files: Vec<PathBuf> = snapshot.entries.iter().filter(|e| e.conflict()).map(|e| snapshot.root.join(&e.path)).collect();
+        if files.is_empty() {
+            return;
+        }
+        let doing = snapshot.state.map_or("applying changes".to_string(), |s| format!("a {}", s.name()));
+        let root = snapshot.root.clone();
+        let mut draft = super::composer::Draft::default();
+        draft.push_text(&format!("Git stopped on conflicts during {doing}. Resolve the conflict markers in "));
+        const MOST: usize = 12;
+        for (i, file) in files.iter().take(MOST).enumerate() {
+            if i > 0 {
+                draft.push_text(" ");
+            }
+            draft.push_chip(super::mentions::path_mention(file, Some(&root)));
+        }
+        if files.len() > MOST {
+            draft.push_text(&format!(" and the {} other conflicted files `git status` lists", files.len() - MOST));
+        }
+        draft.push_text(". Keep what both sides meant where they can live together, and tell me where you had to choose. Don't stage, commit or continue: I'll review first.");
+        self.composer.update(cx, |input, cx| input.insert_content(draft, cx));
+        self.active = 0;
+        if let Some(window) = window {
+            self.composer.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// A conflicted file's menu: the ways to settle it.
+    fn conflict_menu(&mut self, path: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |cx: &App| {
+            let busy = weak.upgrade().is_none_or(|w| w.read(cx).git_busy);
+            let settle = |label: &'static str, glyph: IconName, description: &'static str, side: Option<git::Side>| {
+                let (weak, path) = (weak.clone(), path.clone());
+                crate::menu::Entry::Item(crate::menu::Item::new(label).icon(glyph).description(description).disabled(busy).on_click(move |_, cx| {
+                    let _ = weak.update(cx, |s, cx| s.settle_file(&path, side, cx));
+                }))
+            };
+            let (open, view, ask) = (weak.clone(), weak.clone(), weak.clone());
+            let (conflict, file) = (path.clone(), path.clone());
+            vec![
+                crate::menu::Entry::Item(crate::menu::Item::new("Open conflict").icon(Glyph::FileDiff).description("Pick a side for each conflict").on_click(move |_, cx| {
+                    let _ = open.update(cx, |s, cx| s.open(TabKind::GitDiff(conflict.clone(), false), cx));
+                })),
+                crate::menu::Entry::Separator,
+                settle("Keep current", IconName::ArrowUp, "The whole file as it was checked out", Some(git::Side::Current)),
+                settle("Take incoming", IconName::ArrowDown, "The whole file as it was being brought in", Some(git::Side::Incoming)),
+                settle("Mark as resolved", IconName::Check, "Stage the file as it stands now", None),
+                crate::menu::Entry::Separator,
+                crate::menu::Entry::Item(crate::menu::Item::new("Ask agent to resolve").icon(Glyph::Sparkle).on_click(move |_, cx| {
+                    let _ = ask.update(cx, |s, cx| s.resolve_with_agent(None, cx));
+                })),
+                crate::menu::Entry::Item(crate::menu::Item::new("View file").icon(Glyph::FileCode).disabled(!path.is_file()).on_click(move |_, cx| {
+                    let _ = view.update(cx, |s, cx| s.open(TabKind::File(file.clone()), cx));
+                })),
+            ]
+        });
+        self.open_popover("conflict-menu", position, Corner::TopLeft, 270., None, build, window, cx);
+    }
+
+    /// A conflicted file as VS Code shows one: the whole file, each conflict
+    /// tinted in place between its markers, with a row above it to accept
+    /// the current side, the incoming one, or both.
+    fn conflict_view(&self, path: &Path, text: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let Some(text) = text else {
+            return empty(colors, IconName::TriangleAlert, "No lines to pick between", "One side deleted this file, or it isn't text. Accept one side of it whole with the buttons above.").into_any_element();
+        };
+        let (rows, blocks) = conflict_rows(text);
+        if blocks.is_empty() {
+            return empty(colors, IconName::CircleCheck, "Every conflict is settled", "Mark the file as resolved to stage it.").into_any_element();
+        }
+        let (rows, blocks) = (Rc::new(rows), Rc::new(blocks));
+        let height = crate::theme::editor_line_height();
+        let gutter = (rows.iter().filter_map(ConflictRow::number).max().unwrap_or(1).to_string().len().max(3) as f32) * 8. + 16.;
+        let busy = self.git_busy;
+        let path = path.to_owned();
+        uniform_list(
+            SharedString::from(format!("conflict-{}", path.display())),
+            rows.len(),
+            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                let colors = palette(cx);
+                range
+                    .map(|i| {
+                        let line = |number: Option<usize>, text: SharedString, bg: Option<u32>, fg: u32| {
+                            row()
+                                .h(px(height))
+                                .w_full()
+                                .when_some(bg, |s, bg| s.bg(rgb(bg)))
+                                .child(
+                                    div()
+                                        .w(px(gutter))
+                                        .flex_shrink_0()
+                                        .pr_3()
+                                        .text_right()
+                                        .text_color(rgb(colors.quiet))
+                                        .children(number.map(|n| n.to_string())),
+                                )
+                                .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_color(rgb(fg)).child(text))
+                        };
+                        match &rows[i] {
+                            ConflictRow::Line { number, text, region } => {
+                                let bg = match region {
+                                    Region::Plain => None,
+                                    Region::Current => Some(colors.green_tint),
+                                    Region::Incoming => Some(colors.blue_tint),
+                                };
+                                line(Some(*number), text.clone(), bg, colors.text).into_any_element()
+                            }
+                            ConflictRow::Marker { number, text, region, note } => {
+                                let (bg, hue) = match region {
+                                    Region::Current => (colors.green_tint, colors.green),
+                                    Region::Incoming => (colors.blue_tint, colors.blue),
+                                    Region::Plain => (colors.hover, colors.muted),
+                                };
+                                line(Some(*number), text.clone(), Some(bg), colors.muted)
+                                    .when_some(*note, |s, note| s.child(div().flex_shrink_0().pr_3().text_color(rgb(hue)).font_family(crate::theme::ui_font()).text_size(px(crate::theme::scaled_ui(11.5))).child(note)))
+                                    .into_any_element()
+                            }
+                            ConflictRow::Actions(index) => {
+                                let index = *index;
+                                let action = |id: &'static str, text: &'static str, take: git::Take| {
+                                    let (path, block) = (path.clone(), blocks[index].clone());
+                                    div()
+                                        .id((id, index))
+                                        .text_color(rgb(colors.muted))
+                                        .when(!busy, |s| {
+                                            s.cursor_pointer()
+                                                .hover(|s| s.text_color(rgb(colors.blue)))
+                                                .on_click(cx.listener(move |s, _, _, cx| s.settle_conflict(path.clone(), index, block.clone(), take, cx)))
+                                        })
+                                        .child(text)
+                                };
+                                let bar = || div().text_color(rgb(colors.quiet)).child("|");
+                                row()
+                                    .h(px(height))
+                                    .w_full()
+                                    .gap(px(6.))
+                                    .pl(px(gutter))
+                                    .font_family(crate::theme::ui_font())
+                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .child(action("accept-current", "Accept Current Change", git::Take::Current))
+                                    .child(bar())
+                                    .child(action("accept-incoming", "Accept Incoming Change", git::Take::Incoming))
+                                    .child(bar())
+                                    .child(action("accept-both", "Accept Both Changes", git::Take::Both))
+                                    .into_any_element()
+                            }
+                        }
+                    })
+                    .collect()
+            }),
+        )
+        .editor_font()
+        .py_2()
+        .size_full()
+        .into_any_element()
+    }
+
     pub(super) fn changes_page(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let mut page = col().flex_1().min_h_0();
@@ -1410,7 +1976,6 @@ impl Workspace {
                 .child(self.worktree_picker(colors, &folder, snapshot, cx))
                 .child(self.git_actions(cx)),
         );
-        page = page.children(self.progress_banner(colors, snapshot, cx));
 
         let sections = Section::ALL.map(|section| (section, section.entries(snapshot)));
         let open = match &self.tabs[self.active].kind {
@@ -1433,23 +1998,36 @@ impl Workspace {
                     .h(px(30.))
                     .px_3()
                     .gap_2()
-                    .child(
-                        tick(colors, ("section-tick", n), staged, can_toggle)
-                            .when(can_toggle, |s| {
-                                s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(group_tip).build(w, cx))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        let Some(snapshot) = s.git_snapshot() else { return };
-                                        let operation = toggle_operation(&section.entries(snapshot), staged);
-                                        s.git_operation(operation, cx)
-                                    }))
-                            }),
-                    )
+                    .when(conflicts, |s| s.child(div().size(px(14.)).flex_shrink_0()))
+                    .when(!conflicts, |s| {
+                        s.child(
+                            tick(colors, ("section-tick", n), staged, can_toggle)
+                                .when(can_toggle, |s| {
+                                    s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(group_tip).build(w, cx))
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            let Some(snapshot) = s.git_snapshot() else { return };
+                                            let operation = toggle_operation(&section.entries(snapshot), staged);
+                                            s.git_operation(operation, cx)
+                                        }))
+                                }),
+                        )
+                    })
                     .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::MEDIUM).text_color(rgb(if conflicts { colors.red } else { colors.muted })).child(title))
                     .child(count_badge(colors, entries.len()))
                     .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
                     .when(!conflicts, |s| {
                         s.child(stat(colors, adds, dels))
                             .child(self.discard_button(("discard-section", n), section, cx))
+                    })
+                    .when(conflicts, |s| {
+                        s.child(
+                            Button::new("resolve-with-agent")
+                                .icon(IconName::Bot)
+                                .ghost()
+                                .xsmall()
+                                .tooltip("Ask agent to resolve")
+                                .on_click(cx.listener(|s, _, window, cx| s.resolve_with_agent(Some(window), cx))),
+                        )
                     }),
             );
             for (i, entry) in entries.iter().take(MAX_ROWS).enumerate() {
@@ -1481,14 +2059,17 @@ impl Workspace {
                         .cursor_pointer()
                         .when(active, |s| s.bg(rgb(colors.selected)))
                         .when(!active, |s| s.hover(|s| s.bg(rgb(colors.hover))))
-                        .child(checkbox.when(can_toggle, |s| {
-                            s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    // The row behind opens the diff; the box only stages.
-                                    cx.stop_propagation();
-                                    s.git_operation(operation.clone(), cx)
-                                }))
-                        }))
+                        .when(conflicts, |s| s.child(div().size(px(14.)).flex_shrink_0()))
+                        .when(!conflicts, |s| {
+                            s.child(checkbox.when(can_toggle, |s| {
+                                s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        // The row behind opens the diff; the box only stages.
+                                        cx.stop_propagation();
+                                        s.git_operation(operation.clone(), cx)
+                                    }))
+                            }))
+                        })
                         .child(
                             line_with_detail(
                                 name.to_string(),
@@ -1500,8 +2081,9 @@ impl Workspace {
                             .text_color(rgb(if status == b'D' { colors.muted } else { colors.text })),
                         )
                         .map(|s| match entry.stat(staged) {
+                            _ if conflicts => s,
                             Some((adds, dels)) => s.child(stat(colors, adds, dels)),
-                            None if status == b'D' || conflicts => s,
+                            None if status == b'D' => s,
                             None => s.child(label(colors, "binary").text_size(px(crate::theme::scaled_ui(11.)))),
                         })
                         .child(
@@ -1509,7 +2091,7 @@ impl Workspace {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .text_center()
-                                .font_family(mono())
+                                .mono_font()
                                 .text_size(px(crate::theme::scaled_mono(11.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(hue))
@@ -1517,11 +2099,11 @@ impl Workspace {
                         )
                         .on_mouse_down(MouseButton::Right, {
                             let path = path.clone();
-                            // Conflicts are settled in the editor, not thrown away from here.
+                            // Conflicts are settled, not thrown away, from here.
                             let entry = (!conflicts).then(|| (*entry).clone());
                             cx.listener(move |s, e: &MouseDownEvent, window, cx| match &entry {
                                 Some(entry) => s.change_menu(path.clone(), entry.clone(), staged, e.position, window, cx),
-                                None => s.diff_menu(path.clone(), e.position, window, cx),
+                                None => s.conflict_menu(path.clone(), e.position, window, cx),
                             })
                         })
                         .on_click(cx.listener(move |s, _, _, cx| s.open(TabKind::GitDiff(path.clone(), staged), cx))),
@@ -1563,9 +2145,15 @@ impl Workspace {
         let amending = self.amend && can_amend;
         // Only what is staged is committed; nothing is staged on the way. An
         // amend may only reword the message.
-        let can_commit = !self.git_busy && message && !conflicted && (staged > 0 || amending);
+        // A merge whose conflicts are settled is committed even if it changed nothing.
+        let merging = snapshot.state == Some(git::InProgress::Merge);
+        // A rebase, cherry-pick or revert carries on from the same button once settled.
+        let carry_on = snapshot.state.filter(|s| *s != git::InProgress::Merge);
+        let can_commit = !self.git_busy && !conflicted && (carry_on.is_some() || (message && (staged > 0 || amending || merging)));
         let commit_tip: SharedString = if conflicted {
             "Resolve conflicts before committing".into()
+        } else if let Some(state) = carry_on {
+            format!("Continue the {}", state.name()).into()
         } else if amending && !message {
             "Enter a commit message".into()
         } else if amending {
@@ -1577,6 +2165,8 @@ impl Workspace {
                 (0, d) => format!("Take {d} file{} out of the last commit", plural(d)).into(),
                 (n, d) => format!("Add {n} staged file{} and take {d} out of the last commit", plural(n)).into(),
             }
+        } else if merging && message {
+            "Commit the merge".into()
         } else if staged == 0 {
             "Nothing staged. Tick the files to commit".into()
         } else if !message {
@@ -1586,18 +2176,6 @@ impl Workspace {
         };
         let height = self.settings.commit_box_height;
         let running = self.git_running;
-        let pushable = !self.git_busy && snapshot.can_push();
-        let push_tip: SharedString = match (&snapshot.upstream, snapshot.ahead) {
-            _ if snapshot.last_commit.is_none() => "Nothing to push yet".into(),
-            (None, _) => "Push this branch and track it on the remote".into(),
-            (Some(up), 0) => format!("Up to date with {up}").into(),
-            (Some(up), n) => format!("Push {n} commit{} to {up}", if n == 1 { "" } else { "s" }).into(),
-        };
-        let push_label = match running {
-            Some(GitRunning::Push) => "Pushing…".to_string(),
-            _ if snapshot.upstream.is_some() && snapshot.ahead > 0 => format!("Push {}", snapshot.ahead),
-            _ => "Push".to_string(),
-        };
         let last = snapshot.last_commit.clone();
         let pushed = snapshot.pushed();
         let commit_box = col()
@@ -1663,14 +2241,15 @@ impl Workspace {
                     .px(px(14.))
                     .pt(px(12.))
                     .pb(px(6.))
+                    .debug_selector(|| "commit-field".into())
                     // Commit messages are set in the code font, as in a terminal.
-                    .font_family(mono())
+                    .mono_font()
                     .text_size(px(crate::theme::mono_size()))
                     .child(
                         Input::new(&self.commit_message)
                             .appearance(false)
                             .p_0()
-                            .font_family(mono())
+                            .mono_font()
                             .text_size(px(crate::theme::mono_size()))
                             .when(height.is_some(), |s| s.h(relative(1.))),
                     )
@@ -1712,11 +2291,7 @@ impl Workspace {
                                 }),
                         )
                     } else {
-                        s.child(
-                            bar_button(colors, "push", Some(IconName::ArrowUp), push_label, pushable)
-                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(push_tip.clone()).build(window, cx))
-                                .when(pushable, |s| s.on_click(cx.listener(|s, _, _, cx| s.git_operation(Operation::Push, cx)))),
-                        )
+                        s.child(self.sync_button(colors, snapshot, cx))
                     })
                     .child(
                         row()
@@ -1752,48 +2327,65 @@ impl Workspace {
                         } else {
                             "Write a commit message for all changes"
                         };
-                        s.child(
-                            div()
-                                .id("write-commit")
-                                .size(px(24.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .child({
-                                    let glyph = icon(Glyph::Sparkle).size(px(13.)).text_color(rgb(if writing { colors.blue } else { colors.muted }));
-                                    if writing {
-                                        div()
-                                            .child(glyph)
-                                            .with_animation(
-                                                "write-commit-pulse",
-                                                Animation::new(std::time::Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.4, 1.)),
-                                                |s, t| s.opacity(t),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        glyph.into_any_element()
-                                    }
-                                })
-                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(write_tip).build(window, cx))
-                                .when(can_write, |s| {
-                                    s.cursor_pointer()
-                                        .hover(|s| s.bg(rgb(colors.hover)))
-                                        .active(|s| s.bg(rgb(colors.border)))
-                                        .on_click(cx.listener(|s, _, _, cx| s.write_commit_message(cx)))
-                                })
-                                .when(!can_write, |s| s.opacity(0.5)),
-                        )
-                        .child(
-                            bar_button(colors, "commit", None, if running == Some(GitRunning::Commit) { "Committing…" } else { "Commit" }, can_commit)
-                                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(commit_tip.clone()).build(window, cx))
-                                .when(can_commit, |s| {
-                                    s.on_click(cx.listener(|s, _, _, cx| {
+                        // One button in two parts: have a message written, and commit.
+                        let press = |s: Stateful<Div>| s.cursor_pointer().hover(|s| s.bg(rgb(colors.popover_hover))).active(|s| s.bg(rgb(colors.border)));
+                        let glyph = icon(Glyph::MessageSparkle).size(px(14.)).text_color(rgb(if writing { colors.blue } else { colors.muted }));
+                        let write = row()
+                            .id("write-commit")
+                            .h(px(22.))
+                            .w(px(28.))
+                            .justify_center()
+                            .child(if writing {
+                                div()
+                                    .child(glyph)
+                                    .with_animation(
+                                        "write-commit-pulse",
+                                        Animation::new(std::time::Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.4, 1.)),
+                                        |s, t| s.opacity(t),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                glyph.into_any_element()
+                            })
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(write_tip).build(window, cx))
+                            .map(|s| if can_write { press(s).on_click(cx.listener(|s, _, _, cx| s.write_commit_message(cx))) } else { s.opacity(0.5) });
+                        let commit = row()
+                            .id("commit")
+                            .h(px(22.))
+                            .px(px(9.))
+                            .child(match (running, carry_on) {
+                                (Some(GitRunning::Other), Some(_)) => "Continuing…",
+                                (_, Some(_)) => "Continue",
+                                (Some(GitRunning::Commit), _) => "Committing…",
+                                _ => "Commit",
+                            })
+                            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(commit_tip.clone()).build(window, cx))
+                            .map(|s| if can_commit {
+                                press(s).on_click(cx.listener(move |s, _, _, cx| match carry_on {
+                                    Some(state) => s.git_operation(Operation::Continue(state), cx),
+                                    None => {
                                         let message = s.commit_message.read(cx).value().to_string();
                                         s.git_operation(Operation::Commit(message), cx);
-                                    }))
-                                }),
+                                    }
+                                }))
+                            } else {
+                                s.opacity(0.5)
+                            });
+                        s.child(
+                            row()
+                                .h(px(24.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(colors.popover_border))
+                                .bg(rgb(colors.hover))
+                                .shadow_xs()
+                                .overflow_hidden()
+                                .text_size(px(crate::theme::scaled_ui(12.5)))
+                                .text_color(rgb(colors.text))
+                                .child(write)
+                                .child(div().w(px(1.)).h(px(22.)).flex_shrink_0().bg(rgb(colors.popover_border)))
+                                .child(commit),
                         )
                     })
             );
@@ -1812,7 +2404,7 @@ impl Workspace {
                 .bg(rgb(colors.panel))
                 .child(
                     Button::new("show-history")
-                        .icon(Glyph::Graph)
+                        .icon(icon(Glyph::Graph).text_color(rgb(colors.muted)))
                         .ghost()
                         .small()
                         .tooltip("Commit graph")
@@ -1875,7 +2467,7 @@ impl Workspace {
             .gap_2()
             .border_t_1()
             .border_color(rgb(colors.row_border))
-            .child(branch_chip(colors, snapshot.branch.clone()))
+            .child(self.branch_switcher(colors, snapshot, cx))
             .child(div().flex_1())
             .when(!visible.is_empty(), |s| {
                 s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))
@@ -1897,8 +2489,21 @@ impl Workspace {
             Some(Ok(git::Diff::Image { old, new })) => super::media::image_diff(colors, old.as_ref(), new.as_ref(), self.settings.image_diff_stacked),
             Some(Ok(git::Diff::Binary)) => empty(colors, Glyph::FileDiff, "Binary file", "Its change can't be shown as text.").into_any_element(),
             Some(Ok(git::Diff::Large)) => empty(colors, Glyph::FileDiff, "Large file", "This file is too large to diff here.").into_any_element(),
+            Some(Ok(git::Diff::Conflict { text })) => self.conflict_view(path, text.as_deref(), cx),
             Some(Err(error)) => empty(colors, Glyph::FileDiff, "No diff", error.clone()).into_any_element(),
             None => label(colors, "Loading diff…").p_3().into_any_element(),
+        };
+        // What is left to settle in a conflicted file; `None` for an ordinary change.
+        let conflict = match self.git_diffs.get(&(path.to_owned(), staged)) {
+            Some(Ok(git::Diff::Conflict { text })) => {
+                Some(text.as_deref().map(|t| git::conflict_pieces(t).iter().filter(|p| matches!(p, git::ConflictPiece::Block(_))).count()))
+            }
+            _ => None,
+        };
+        let busy = self.git_busy;
+        let settle = |id: &'static str, text: &'static str, tip: &'static str, side: Option<git::Side>, cx: &mut Context<Self>| {
+            let path = path.to_owned();
+            Button::new(id).label(text).ghost().xsmall().disabled(busy).tooltip(tip).on_click(cx.listener(move |s, _, _, cx| s.settle_file(&path, side, cx)))
         };
         let image = matches!(self.git_diffs.get(&(path.to_owned(), staged)), Some(Ok(git::Diff::Image { .. })));
         let stacked = self.settings.image_diff_stacked;
@@ -1922,13 +2527,19 @@ impl Workspace {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgb(colors.row_border))
-                    .child(label(colors, match (shown, moved) {
-                        (true, false) => "Staged · HEAD → Index",
-                        (false, false) => "Unstaged · Index → Working tree",
-                        (true, true) => "All staged · HEAD → Index",
-                        (false, true) => "All unstaged · Index → Working tree",
+                    .child(label(colors, match conflict {
+                        Some(Some(0)) => "Conflict · settled, not yet marked resolved".to_string(),
+                        Some(Some(n)) => format!("Conflict · {n} to settle"),
+                        Some(None) => "Conflict".to_string(),
+                        None => match (shown, moved) {
+                            (true, false) => "Staged · HEAD → Index",
+                            (false, false) => "Unstaged · Index → Working tree",
+                            (true, true) => "All staged · HEAD → Index",
+                            (false, true) => "All unstaged · Index → Working tree",
+                        }
+                        .to_string(),
                     }))
-                    .when_some(entry.and_then(|e| e.stat(shown)), |s, (adds, dels)| s.child(stat(colors, adds, dels)))
+                    .when_some(entry.filter(|_| conflict.is_none()).and_then(|e| e.stat(shown)), |s, (adds, dels)| s.child(stat(colors, adds, dels)))
                     .child(div().flex_1())
                     .when(image, |s| {
                         s.child(
@@ -1937,6 +2548,11 @@ impl Workspace {
                                 .child(layout("image-diff-beside", Glyph::Columns, "Side by side", false))
                                 .child(layout("image-diff-stacked", Glyph::Rows, "Stacked", true)),
                         )
+                    })
+                    .when_some(conflict, |s, left| {
+                        s.child(settle("conflict-keep-current", "Accept All Current", "Settle the whole file with what was checked out", Some(git::Side::Current), cx))
+                            .child(settle("conflict-take-incoming", "Accept All Incoming", "Settle the whole file with what was being brought in", Some(git::Side::Incoming), cx))
+                            .child(settle("conflict-mark-resolved", "Mark resolved", "Stage the file as it stands now", None, cx).map(|b| if left == Some(0) { b.primary() } else { b }))
                     })
                     .child(
                         Button::new("git-view-file").ghost().xsmall().label("Open file").on_click(cx.listener({

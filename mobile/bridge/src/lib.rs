@@ -29,6 +29,7 @@ pub const ALPN: &[u8] = b"chat/remote/1";
 const MAX_LINE: u64 = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 
+// Event kinds passed to the callback; exported to the header as CHAT_EVENT_*.
 pub const EVENT_CONNECTED: i32 = 1;
 pub const EVENT_LINE: i32 = 2;
 pub const EVENT_DISCONNECTED: i32 = 3;
@@ -39,7 +40,8 @@ pub const EVENT_FETCH_FAILED: i32 = 7;
 /// How often a download says how far it got.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
-/// `generation` is what `chat_bridge_connect` returned for the connection the event belongs to.
+/// Called on a background thread. `text` is valid only for the call. `generation`
+/// is what chat_bridge_connect returned for the connection the event is about.
 pub type Callback = extern "C" fn(ctx: *mut c_void, generation: u64, kind: i32, text: *const c_char);
 
 /// The Swift side's context pointer. It outlives every connection (the app
@@ -362,26 +364,31 @@ pub unsafe extern "C" fn chat_bridge_new(secret_hex: *const c_char) -> *const c_
     }
 }
 
-unsafe fn bridge<'a>(b: *const c_void) -> &'a Bridge {
+unsafe fn as_bridge<'a>(b: *const c_void) -> &'a Bridge {
     // A `Box<Bridge>` from `chat_bridge_new`, alive until `chat_bridge_free`.
     unsafe { &*(b as *const Bridge) }
 }
 
+/// The secret key, hex, to keep in the Keychain. Free with chat_bridge_free_string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_secret(b: *const c_void) -> *mut c_char {
-    string_out(unsafe { bridge(b) }.secret_hex())
+pub unsafe extern "C" fn chat_bridge_secret(bridge: *const c_void) -> *mut c_char {
+    string_out(unsafe { as_bridge(bridge) }.secret_hex())
 }
 
+/// This phone's public id. Free with chat_bridge_free_string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_id(b: *const c_void) -> *mut c_char {
-    string_out(unsafe { bridge(b) }.id())
+pub unsafe extern "C" fn chat_bridge_id(bridge: *const c_void) -> *mut c_char {
+    string_out(unsafe { as_bridge(bridge) }.id())
 }
 
+/// Dial the Mac and send `hello` as the first line. Replaces any open connection.
+/// Returns the new connection's generation; events from older ones may still
+/// arrive afterwards and should be dropped.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_connect(b: *const c_void, mac: *const c_char, hello: *const c_char, ctx: *mut c_void, callback: Callback) -> u64 {
-    let (Some(mac), Some(hello)) = (unsafe { str_in(mac) }, unsafe { str_in(hello) }) else { return 0 };
+pub unsafe extern "C" fn chat_bridge_connect(bridge: *const c_void, mac_id: *const c_char, hello: *const c_char, ctx: *mut c_void, callback: Callback) -> u64 {
+    let (Some(mac), Some(hello)) = (unsafe { str_in(mac_id) },unsafe { str_in(hello) }) else { return 0 };
     let ctx = Ctx(ctx);
-    unsafe { bridge(b) }.connect(mac, hello.to_string(), move |generation, kind, text| {
+    unsafe { as_bridge(bridge) }.connect(mac, hello.to_string(), move |generation, kind, text| {
         let ctx = ctx;
         if let Ok(text) = CString::new(text) {
             callback(ctx.0, generation, kind, text.as_ptr());
@@ -391,24 +398,27 @@ pub unsafe extern "C" fn chat_bridge_connect(b: *const c_void, mac: *const c_cha
 
 /// Queue a line for the Mac; false when not connected.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_send(b: *const c_void, line: *const c_char) -> bool {
+pub unsafe extern "C" fn chat_bridge_send(bridge: *const c_void, line: *const c_char) -> bool {
     let Some(line) = (unsafe { str_in(line) }) else { return false };
-    unsafe { bridge(b) }.send(line)
+    unsafe { as_bridge(bridge) }.send(line)
 }
 
+/// Close the connection; no events follow for it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_disconnect(b: *const c_void) {
-    unsafe { bridge(b) }.disconnect();
+pub unsafe extern "C" fn chat_bridge_disconnect(bridge: *const c_void) {
+    unsafe { as_bridge(bridge) }.disconnect();
 }
 
-/// Fetch a shared file by its token into `dest` (a file path); `thumb` for a
-/// small picture of it instead. Events go to `callback` with the returned id in
-/// place of a generation. 0 if the arguments are bad.
+/// Fetch a file the Mac shared, by its token, into `dest` (a file path); with
+/// `thumb`, a small picture of it instead. Bytes go to `dest.part` until done,
+/// and a later fetch picks up from it. Events come to `callback` with the
+/// returned id in place of a generation: FETCH_PROGRESS "received total",
+/// FETCH_DONE the Mac's header (JSON), FETCH_FAILED why. 0 if arguments are bad.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_fetch(b: *const c_void, token: *const c_char, thumb: bool, dest: *const c_char, ctx: *mut c_void, callback: Callback) -> u64 {
+pub unsafe extern "C" fn chat_bridge_fetch(bridge: *const c_void, token: *const c_char, thumb: bool, dest: *const c_char, ctx: *mut c_void, callback: Callback) -> u64 {
     let (Some(token), Some(dest)) = (unsafe { str_in(token) }, unsafe { str_in(dest) }) else { return 0 };
     let ctx = Ctx(ctx);
-    unsafe { bridge(b) }.fetch(token, thumb, PathBuf::from(dest), move |id, kind, text| {
+    unsafe { as_bridge(bridge) }.fetch(token, thumb, PathBuf::from(dest), move |id, kind, text| {
         let ctx = ctx;
         if let Ok(text) = CString::new(text) {
             callback(ctx.0, id, kind, text.as_ptr());
@@ -416,15 +426,16 @@ pub unsafe extern "C" fn chat_bridge_fetch(b: *const c_void, token: *const c_cha
     })
 }
 
-/// Call a download off. What it got so far is kept, to resume from.
+/// Call a download off; no more events come for it. What it got is kept.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_cancel_fetch(b: *const c_void, id: u64) {
-    unsafe { bridge(b) }.cancel_fetch(id);
+pub unsafe extern "C" fn chat_bridge_cancel_fetch(bridge: *const c_void, id: u64) {
+    unsafe { as_bridge(bridge) }.cancel_fetch(id);
 }
 
+/// The six-digit pairing code. Free with chat_bridge_free_string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_pair_code(mac: *const c_char, phone: *const c_char, secret: *const c_char) -> *mut c_char {
-    match (unsafe { str_in(mac) }, unsafe { str_in(phone) }, unsafe { str_in(secret) }) {
+pub unsafe extern "C" fn chat_bridge_pair_code(mac_id: *const c_char, phone_id: *const c_char, secret: *const c_char) -> *mut c_char {
+    match (unsafe { str_in(mac_id) }, unsafe { str_in(phone_id) }, unsafe { str_in(secret) }) {
         (Some(m), Some(p), Some(s)) => string_out(pair_code(m, p, s)),
         _ => std::ptr::null_mut(),
     }
@@ -438,9 +449,9 @@ pub unsafe extern "C" fn chat_bridge_free_string(s: *mut c_char) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn chat_bridge_free(b: *const c_void) {
-    if !b.is_null() {
-        let b = unsafe { Box::from_raw(b as *mut Bridge) };
+pub unsafe extern "C" fn chat_bridge_free(bridge: *const c_void) {
+    if !bridge.is_null() {
+        let b = unsafe { Box::from_raw(bridge as *mut Bridge) };
         b.disconnect();
         b.runtime.shutdown_background();
     }

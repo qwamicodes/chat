@@ -621,7 +621,7 @@ impl Workspace {
         let cached = self.turn_texts.borrow().get(&k).cloned().flatten();
         let (old, new) = cached.unwrap_or_else(|| (git::checkpoint_text(&c.root, &c.start, path), git::checkpoint_text(&c.root, &c.end, path)));
         // The first run of changed lines, by their line numbers after the turn.
-        let lines = super::panes::diff_lines(&old, &new);
+        let lines = super::panes::diff_lines(&old, &new, super::syntax::tab_width());
         let first = lines.iter().position(|l| matches!(l.kind, super::panes::LineKind::Add | super::panes::LineKind::Del));
         let range = first.map(|at| {
             let run: Vec<_> = lines[at..].iter().take_while(|l| matches!(l.kind, super::panes::LineKind::Add | super::panes::LineKind::Del)).collect();
@@ -736,12 +736,13 @@ impl Workspace {
                         // Each file scrolls sideways on its own, as a diff pane does.
                         let side = SharedString::from(format!("turn-side-{}-{full}", c.end));
                         let offset = self.sideways_offset(&side);
-                        match super::panes::diff_body(colors, &full, &old, &new, offset, None, decor, &code, None, window) {
-                            Some((rows, longest, gutter)) => self
-                                .scroll_sideways(side, longest, gutter, window, div().py_1().child(rows), cx)
-                                .h_auto()
-                                .into_any_element(),
-                            None => label(colors, "No changes in this file.").px_3().py_2().into_any_element(),
+                        let shown = super::panes::diff_shown_now(&full, &old, &new);
+                        if shown.rows.lines.is_empty() {
+                            label(colors, "No changes in this file.").px_3().py_2().into_any_element()
+                        } else {
+                            // Stacked, every row is drawn: the list scrolls them, not the pane.
+                            let (rows, longest, gutter) = super::panes::diff_body(colors, &shown, (0., f32::MAX), offset, None, decor, &code, None, window);
+                            self.scroll_sideways(side, longest, gutter, super::panes::editor_glyph_width(window), div().py_1().child(rows), cx).h_auto().into_any_element()
                         }
                     }
                 },

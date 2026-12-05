@@ -1,0 +1,40 @@
+[package]
+name = "chat-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Chat's non-UI half: agents, threads, storage, settings, git, language servers"
+
+[dependencies]
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-component-assets.workspace = true
+similar.workspace = true
+markdown.workspace = true
+agent-client-protocol.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+lsp-types.workspace = true
+notify.workspace = true
+ignore.workspace = true
+base64.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+iroh.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
+data-encoding.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+block.workspace = true
+cocoa.workspace = true
+objc.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
