@@ -46,6 +46,8 @@ mod place;
 mod branch_prompt;
 mod plan_view;
 mod prs;
+mod notes;
+mod titles;
 mod transcript;
 mod usage;
 use chat_widgets::bubble;
@@ -466,6 +468,18 @@ pub struct Workspace {
     /// For each Changes diff tab, the side it shows: its own, or the other
     /// once everything in its file moved across.
     git_diff_sides: HashMap<(PathBuf, bool), bool>,
+    /// Threads, by id, a helper agent is naming again.
+    retitling: HashSet<usize>,
+    /// The field at the foot of the thread list for jotting a note.
+    note_input: Entity<InputState>,
+    /// The notes section is folded down to its heading.
+    notes_folded: bool,
+    /// The field a note is rewritten in, and the note (by when it was noted)
+    /// being rewritten.
+    note_edit_input: Entity<InputState>,
+    editing_note: Option<i64>,
+    /// Notes picked to prompt together, by when they were noted.
+    picked_notes: std::collections::BTreeSet<i64>,
     /// Each repository's pull requests, by its root, for the PRs page.
     prs: HashMap<PathBuf, prs::Prs>,
     /// Repositories whose PRs have been asked for, so a page shown asks once.
@@ -537,7 +551,7 @@ pub struct Workspace {
     drafts: HashMap<usize, composer::Draft>,
     restore_draft: bool,
     /// A project's commit message and thread search, kept while it isn't showing.
-    project_inputs: HashMap<ProjectId, (String, String)>,
+    project_inputs: HashMap<ProjectId, (String, String, String)>,
     restore_project_inputs: bool,
     /// Files and symbols to mention with `@`, for the current project.
     mention_index: Option<Rc<mentions::Index>>,
@@ -609,6 +623,9 @@ enum GitRunning {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
+        let note_input =
+            cx.new(|cx| InputState::new(window, cx).auto_grow(3, 12).placeholder("Jot an idea or a fix for later…"));
+        let note_edit_input = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 8));
         let composer = cx.new(|cx| composer::Composer::new(window, cx).rows(2, 12).placeholder("Ask for a change, or how something works…"));
         cx.observe(&thread_search, |s, _, cx| {
             s.search_threads(cx);
@@ -703,6 +720,12 @@ impl Workspace {
             thread_servers: HashMap::new(),
             views: HashMap::new(),
             thread_search,
+            note_input,
+            notes_folded: false,
+            retitling: HashSet::new(),
+            note_edit_input,
+            editing_note: None,
+            picked_notes: Default::default(),
             thread_find,
             thread_find_open: false,
             return_focus: None,
@@ -930,6 +953,7 @@ impl Workspace {
         .detach();
         workspace.observe_command_draft(cx);
         workspace.observe_branch_draft(cx);
+        workspace.observe_note_input(window, cx);
         workspace.observe_mention_draft(cx);
         cx.subscribe_in(&workspace.composer, window, |s, _, e: &composer::ContextMenu, window, cx| s.composer_menu(e.0, window, cx))
             .detach();
@@ -973,7 +997,15 @@ impl Workspace {
         };
         let leaving_id = self.current_project().id;
         self.views.insert(leaving_id, leaving);
-        let inputs = (self.commit_message.read(cx).value().to_string(), self.thread_search.read(cx).value().to_string());
+        // The note being jotted is the project's own too; a rewrite or a pick
+        // of its notes doesn't follow to the next.
+        let inputs = (
+            self.commit_message.read(cx).value().to_string(),
+            self.thread_search.read(cx).value().to_string(),
+            self.note_input.read(cx).value().to_string(),
+        );
+        self.editing_note = None;
+        self.picked_notes.clear();
         self.project_inputs.insert(leaving_id, inputs);
         self.restore_project_inputs = true;
         self.project = index;
@@ -2625,9 +2657,10 @@ impl Render for Workspace {
         }
         if std::mem::take(&mut self.restore_project_inputs) {
             let id = self.current_project().id;
-            let (commit, search) = self.project_inputs.remove(&id).unwrap_or_default();
+            let (commit, search, note) = self.project_inputs.remove(&id).unwrap_or_default();
             self.commit_message.update(cx, |s, cx| s.set_value(commit, window, cx));
             self.thread_search.update(cx, |s, cx| s.set_value(search, window, cx));
+            self.note_input.update(cx, |s, cx| s.set_value(note, window, cx));
         }
         if let Some(message) = self.restore_commit_message.take() {
             if self.commit_message.read(cx).value().trim().is_empty() {

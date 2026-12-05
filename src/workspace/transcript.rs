@@ -97,7 +97,7 @@ fn percent_decode(s: &str) -> String {
 
 /// When something happened, as briefly as it can be told from now: the time of
 /// day today, then "Yesterday", then the date.
-fn clock(at_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
+pub(super) fn clock(at_ms: i64, now: chrono::DateTime<chrono::Local>) -> String {
     use chrono::{Datelike, TimeZone};
     let Some(at) = chrono::Local.timestamp_millis_opt(at_ms).single() else { return String::new() };
     let time = at.format("%-I:%M %p");

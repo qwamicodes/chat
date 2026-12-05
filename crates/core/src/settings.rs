@@ -172,6 +172,17 @@ pub struct Settings {
     /// AGENTS.md; without one, Chat's own `commit-instructions.md` if written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_instructions: Option<PathBuf>,
+    /// Notes jotted in the thread list to prompt later, newest first, by
+    /// project key (empty for Chats).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<String, Vec<Note>>,
+}
+
+/// An idea or fix noted to prompt later, and when it was noted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Note {
+    pub text: String,
+    pub at: i64,
 }
 
 /// Where things were left: the project on show, each project's thread and

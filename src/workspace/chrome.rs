@@ -978,6 +978,22 @@ impl Workspace {
                         row()
                             .flex_shrink_0()
                             .when(!armed, |s| s.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+                            // Named again from what it's about, as the title script names chats.
+                            .when(!armed && !t.is_blank(), |s| {
+                                let naming = self.retitling.contains(&id);
+                                s.child(
+                                    Button::new(("thread-retitle", id))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Glyph::Sparkle)
+                                        .loading(naming)
+                                        .tooltip(if naming { "Naming it…" } else { "Regenerate title: category: short description" })
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            cx.stop_propagation();
+                                            s.regenerate_title(id, cx);
+                                        })),
+                                )
+                            })
                             // Marked unread, its dot stays until it's opened again.
                             .when(!armed && !t.unread, |s| {
                                 s.child(
@@ -1095,6 +1111,8 @@ impl Workspace {
                     .child(div().id("thread-list").size_full().overflow_y_scroll().track_scroll(&self.thread_scroll).child(list))
                     .vertical_scrollbar(&self.thread_scroll),
             )
+            // Ideas and fixes noted to prompt later, under the threads.
+            .child(self.notes_view(cx))
             .into_any_element()
     }
 

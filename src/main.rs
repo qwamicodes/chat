@@ -37,6 +37,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
             gpui_component::input::Enter { secondary: false },
             Some("Composer > Input"),
         ),
+        // Notes are multi-line: Enter keeps the note, Shift+Enter starts a new line.
+        KeyBinding::new("shift-enter", gpui_component::input::Enter { secondary: false }, Some("Notes > Input")),
         // A waiting question card: choose, move between questions, send or skip.
         KeyBinding::new("up", AskUp, Some("Ask")),
         KeyBinding::new("down", AskDown, Some("Ask")),

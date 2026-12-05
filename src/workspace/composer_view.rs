@@ -47,12 +47,8 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
     })
 }
 
-/// A quiet control in the composer's footer: glyph and current value.
-fn option(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str) -> Stateful<Div> {
-    option_face(colors, id, glyph, text, tip, false).rounded(px(5.)).hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
-}
-
-/// An option's look without its shape or hover, which `option` and `segment` add.
+/// A quiet control in the composer's footer, glyph and current value, without
+/// its shape or hover, which `segment` adds.
 /// While its menu is `open` it has no tooltip, which would sit over the menu.
 fn option_face(colors: Palette, id: &'static str, glyph: impl Into<Icon>, text: impl Into<SharedString>, tip: &'static str, open: bool) -> Stateful<Div> {
     row()
