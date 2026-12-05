@@ -23,6 +23,9 @@ pub(super) enum Overlap {
     NoFit { unstage: bool },
 }
 
+/// How tall a file being edited in a review is; it scrolls inside.
+const EDIT_HEIGHT: f32 = 460.;
+
 /// The most files a card lists before saying how many more there are.
 const FILES_SHOWN: usize = 12;
 
@@ -572,6 +575,20 @@ impl Workspace {
             )
             .children(counts.map(|(a, d)| stat(colors, a, d)))
             .when(stage == Some(git::TurnStage::Unclear), |s| s.child(pill("Partly staged", colors.amber, colors.hover)))
+            // Edit it here, in place of its diff.
+            .child({
+                let (c, path) = (c.clone(), path.to_owned());
+                let editing = self.turn_editing.contains_key(&(k.0.clone(), k.1.clone(), path.clone()));
+                Button::new((SharedString::from(format!("turn-{tag}-edit")), n))
+                    .xsmall()
+                    .map(|b| if editing { b.label("Done").icon(IconName::Check) } else { b.ghost().icon(Glyph::Pencil) })
+                    .tooltip(if editing { "Save and show the diff again" } else { "Edit this file right here" })
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        // Not the header's own click, which folds the file.
+                        cx.stop_propagation();
+                        s.toggle_turn_edit(&c, &path, cx);
+                    }))
+            })
             // The file itself, at the first of this turn's changes.
             .child({
                 let (c, path) = (c.clone(), path.to_owned());
@@ -593,6 +610,13 @@ impl Workspace {
     /// change starts and lit up for a moment; the editor's gutter marks show
     /// what's changed in it.
     fn open_turn_file(&mut self, c: &TurnChanges, path: &Path, cx: &mut Context<Self>) {
+        let range = self.first_change(c, path);
+        self.open_at(c.root.join(path), range, cx);
+    }
+
+    /// The first run of lines a turn changed in a file, 1-based, by their
+    /// numbers after the turn; only removals give the line after them.
+    fn first_change(&self, c: &TurnChanges, path: &Path) -> Option<(usize, usize)> {
         let k = (c.start.clone(), c.end.clone(), path.to_owned());
         let cached = self.turn_texts.borrow().get(&k).cloned().flatten();
         let (old, new) = cached.unwrap_or_else(|| (git::checkpoint_text(&c.root, &c.start, path), git::checkpoint_text(&c.root, &c.end, path)));
@@ -612,7 +636,42 @@ impl Workspace {
                 }
             }
         });
-        self.open_at(c.root.join(path), range, cx);
+        range
+    }
+
+    /// Edit a turn's file right in its review, in the same editor a file tab
+    /// has, at the turn's first change; again, save it and show the diff.
+    fn toggle_turn_edit(&mut self, c: &TurnChanges, path: &Path, cx: &mut Context<Self>) {
+        let k = (c.start.clone(), c.end.clone(), path.to_owned());
+        let full = c.root.join(path);
+        if self.turn_editing.remove(&k).is_some() {
+            self.save_edit(&full, cx);
+            // Let it go unless a tab or window still shows it.
+            if !self.turn_editing.values().any(|p| *p == full) {
+                self.forget_file(&full, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if !full.is_file() {
+            self.show_notice(super::toast::ToastKind::Info, "Nothing to edit", Some("This file isn't there any more.".into()), None, cx);
+            return;
+        }
+        if !self.files.contains_key(&full) {
+            self.files.insert(full.clone(), super::read_lines(&full));
+            self.load_file_git(full.clone(), cx);
+        }
+        // Open at the turn's change, lit up for a moment.
+        if let Some((first, last)) = self.first_change(c, path) {
+            let end = self.files.get(&full).and_then(|f| f.as_ref().ok()).map_or(0, |f| f.lines.len().saturating_sub(1));
+            let (first, last) = (first.saturating_sub(1).min(end), last.saturating_sub(1).min(end));
+            self.reveal_line(&full, first, cx);
+            self.flash = Some(super::Flash { path: full.clone(), rows: first..=last.max(first), at: std::time::Instant::now() });
+        }
+        // Shown open, with its editor in place of the diff.
+        self.turn_folded.remove(&k);
+        self.turn_editing.insert(k, full);
+        cx.notify();
     }
 
     /// Everything a turn (or a run of turns) changed in one tab, as GitHub
@@ -645,7 +704,27 @@ impl Workspace {
             let stage = stages.get(path).copied();
             let header = self.turn_file_header(colors, &c, n, path, *counts, stage, false, cx);
             let full = path.to_string_lossy().into_owned();
+            let editing = self.turn_editing.get(&(k.0.clone(), k.1.clone(), path.clone()));
             let body = (!folded(path)).then(|| match counts {
+                // Being edited: the file's own editor, with its change marks.
+                _ if editing.is_some() => {
+                    let full = editing.cloned().unwrap_or_default();
+                    match self.edits.get(&full) {
+                        Some(edit) => {
+                            let decorations = self.decorations(&full, edit, cx);
+                            edit.input.update(cx, |s, _| s.decorations = decorations);
+                            div()
+                                .h(px(EDIT_HEIGHT))
+                                .border_b_1()
+                                .border_color(rgb(colors.row_border))
+                                .font_family(crate::theme::mono())
+                                .text_size(px(crate::theme::mono_size()))
+                                .child(gpui_component::input::Input::new(&edit.input).appearance(false).h_full())
+                                .into_any_element()
+                        }
+                        None => label(colors, "Opening the editor…").px_3().py_2().into_any_element(),
+                    }
+                }
                 None => label(colors, "Binary file: its change can't be shown as text.").px_3().py_2().into_any_element(),
                 Some(_) => match self.turn_texts(root, start, end, path, cx) {
                     None => label(colors, "Loading…").px_3().py_2().into_any_element(),

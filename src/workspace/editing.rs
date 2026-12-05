@@ -471,7 +471,7 @@ impl Workspace {
     }
 
     /// Everything the editor draws for `path` beyond its text.
-    fn decorations(&self, path: &Path, edit: &Edit, cx: &mut Context<Self>) -> Decorations {
+    pub(super) fn decorations(&self, path: &Path, edit: &Edit, cx: &mut Context<Self>) -> Decorations {
         let colors = palette(cx);
         let this = cx.weak_entity();
         let source = LineSource::File(path.to_path_buf());

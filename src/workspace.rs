@@ -424,6 +424,9 @@ pub struct Workspace {
     refill_composer: Option<composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
     turn_revert_armed: Option<(String, String)>,
+    /// Files being edited in turns' changes tabs, by start, end and path in
+    /// the checkout, with the file's full path: their editors stay open.
+    turn_editing: HashMap<(String, String, PathBuf), PathBuf>,
     /// Files in turns' changes tabs that overlapped another turn when staged:
     /// start, end, path.
     turn_overlaps: HashMap<(String, String, PathBuf), turns::Overlap>,
@@ -716,6 +719,7 @@ impl Workspace {
             plan_explains: HashMap::new(),
             refill_composer: None,
             turn_overlaps: HashMap::new(),
+            turn_editing: HashMap::new(),
             turn_folded: HashSet::new(),
             turn_reveal: RefCell::default(),
             turn_scroll: ScrollHandle::new(),
@@ -2095,7 +2099,8 @@ impl Workspace {
     /// and let its server forget it.
     fn forget_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let shown = |p: &PathBuf| p == path;
-        if self.detached.contains_key(path) {
+        // Detached, or being edited in a turn's review: still shown.
+        if self.detached.contains_key(path) || self.turn_editing.values().any(|p| p == path) {
             return;
         }
         if !self.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) if shown(p))) {
@@ -2211,6 +2216,16 @@ impl Workspace {
         let kind = self.tabs.remove(index).kind;
         if let TabKind::File(path) | TabKind::Diff(path) | TabKind::GitDiff(path, _) = &kind {
             self.forget_file(path, cx);
+        }
+        // A turn's review: files being edited in it are saved and let go.
+        if let TabKind::TurnDiff { start, end, .. } = &kind {
+            let keys: Vec<_> = self.turn_editing.keys().filter(|(a, b, _)| a == start && b == end).cloned().collect();
+            for key in keys {
+                if let Some(path) = self.turn_editing.remove(&key) {
+                    self.save_edit(&path, cx);
+                    self.forget_file(&path, cx);
+                }
+            }
         }
         if self.active >= index {
             self.active = self.active.saturating_sub(1);
@@ -2580,6 +2595,13 @@ impl Render for Workspace {
         if let Some(TabKind::File(path)) = self.tabs.get(self.active).map(|t| t.kind.clone()) {
             self.ensure_editor(&path, window, cx);
         }
+        // So do files being edited in a turn's review on show.
+        if let Some(TabKind::TurnDiff { start, end, .. }) = self.tabs.get(self.active).map(|t| t.kind.clone()) {
+            let editing: Vec<PathBuf> = self.turn_editing.iter().filter(|((s, e, _), _)| *s == start && *e == end).map(|(_, p)| p.clone()).collect();
+            for path in editing {
+                self.ensure_editor(&path, window, cx);
+            }
+        }
         // With nothing focused, keys would stop at the window root; the workspace takes them instead.
         if window.focused(cx).is_none() {
             self.focus.focus(window);
@@ -2706,8 +2728,16 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|s, _: &CloseTab, _, cx| s.close(s.active, cx)))
             .on_action(cx.listener(|s, _: &Save, _, cx| {
-                if let Some(TabKind::File(path)) = s.tabs.get(s.active).map(|t| t.kind.clone()) {
-                    s.save_edit(&path, cx);
+                match s.tabs.get(s.active).map(|t| t.kind.clone()) {
+                    Some(TabKind::File(path)) => s.save_edit(&path, cx),
+                    // A turn's review: the files being edited in it.
+                    Some(TabKind::TurnDiff { start, end, .. }) => {
+                        let editing: Vec<PathBuf> = s.turn_editing.iter().filter(|((a, b, _), _)| *a == start && *b == end).map(|(_, p)| p.clone()).collect();
+                        for path in editing {
+                            s.save_edit(&path, cx);
+                        }
+                    }
+                    _ => {}
                 }
             }))
             .on_action(cx.listener(|s, _: &NextTab, _, cx| s.cycle(1, cx)))
