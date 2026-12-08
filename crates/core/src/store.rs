@@ -138,17 +138,23 @@ impl Store {
         std::fs::create_dir_all(dir).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let path = dir.join("chat.db");
         let mut writer = connect(&path)?;
-        let mut imported = Vec::new();
+        let mut fresh = false;
         migrations::run(&mut writer, migrations::MIGRATIONS, |name, tx| {
-            // The first database is filled from the old thread files.
-            if name == migrations::MIGRATIONS[0].0 {
-                imported = legacy::import_json(tx, &dir.join("threads"))?;
-            }
+            fresh |= name == migrations::MIGRATIONS[0].0;
             if name.ends_with("_backfill_turns") {
                 legacy::backfill_turns(tx)?;
             }
             Ok(())
         })?;
+        // The first database is filled from the old thread files, once every
+        // migration has run: the import writes the columns later ones added.
+        let mut imported = Vec::new();
+        if fresh {
+            let tx = writer.transaction()?;
+            imported = legacy::import_json(&tx, &dir.join("threads"))?;
+            legacy::backfill_turns(&tx)?;
+            tx.commit()?;
+        }
         // Kept, renamed, in case anything went wrong; not read again.
         for file in imported {
             let _ = std::fs::rename(&file, file.with_extension("json.old"));

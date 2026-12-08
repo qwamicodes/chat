@@ -278,7 +278,7 @@ fn status_color(colors: Palette, status: u8) -> u32 {
 }
 
 /// Whether two paths name the same folder, however they are spelled.
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub(super) fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
@@ -661,6 +661,8 @@ impl Workspace {
             _ => None,
         };
         let amended = matches!(operation, Operation::Amend { .. });
+        // Once switched, the branch is pulled in the background so it's current.
+        let switched = matches!(operation, Operation::Switch(_) | Operation::SwitchRemote(_)).then(|| root.clone());
         let undone = matches!(operation, Operation::UndoCommit)
             .then(|| self.git_snapshot().and_then(|s| s.last_commit.as_ref()).map(|c| c.message.clone()))
             .flatten();
@@ -699,6 +701,9 @@ impl Workspace {
                             // Unmerged, it fails with Git's reason and is armed for a forced delete.
                             s.git_operation(Operation::DeleteBranch { name, force: false }, cx);
                             return;
+                        }
+                        if let Some(dir) = switched {
+                            s.pull_in_background(dir, cx);
                         }
                     }
                 }
@@ -954,6 +959,7 @@ impl Workspace {
     /// Start a thread whose agent works in `tree`, a worktree of the project
     /// folder `folder`. An empty thread is used if there is one.
     pub(super) fn start_in_worktree(&mut self, folder: PathBuf, tree: PathBuf, cx: &mut Context<Self>) {
+        let tree_dir = tree.clone();
         let project = self.project;
         let main = self.projects[project].path.clone();
         self.start_thread(cx);
@@ -977,7 +983,42 @@ impl Workspace {
         self.git_picks.remove(&(self.current_thread().map(|t| t.id), folder));
         self.refresh_git(cx);
         self.save_soon(cx);
+        // Moving into a worktree is a switch too: its branch is pulled so it's current.
+        self.pull_in_background(tree_dir, cx);
         cx.notify();
+    }
+
+    /// Pull the branch checked out in `dir` in the background, only when that
+    /// needs no merge, so a branch just switched to is current. Quiet unless
+    /// something came in or it couldn't be brought up to date.
+    pub(super) fn pull_in_background(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let updated = cx.background_executor().spawn(async move { git::update_checked_out(&dir) }).await;
+            let _ = this.update(cx, |s, cx| {
+                match updated {
+                    Ok((branch, git::Updated::Pulled(n))) => s.show_notice(
+                        super::toast::ToastKind::Success,
+                        format!("Pulled {branch}"),
+                        Some(format!("{n} new commit{} from its remote.", if n == 1 { "" } else { "s" }).into()),
+                        None,
+                        cx,
+                    ),
+                    Ok(_) => return,
+                    Err(error) => s.show_notice(
+                        super::toast::ToastKind::Info,
+                        "Couldn't pull after switching",
+                        Some(error.lines().next().unwrap_or(&error).to_string().into()),
+                        None,
+                        cx,
+                    ),
+                }
+                s.git_revision += 1;
+                s.git_diffs.clear();
+                s.refresh_git(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Make a worktree on branch `name` under `~/.chat/worktrees` for the
@@ -999,7 +1040,13 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn({
                 let path = path.clone();
-                async move { git::add_worktree(&root, &path, &name, create) }
+                async move {
+                    // A new branch starts from what's checked out, pulled first so it starts current.
+                    if create {
+                        let _ = git::update_checked_out(&root);
+                    }
+                    git::add_worktree(&root, &path, &name, create)
+                }
             }).await;
             let _ = this.update(cx, |s, cx| {
                 s.git_busy = false;

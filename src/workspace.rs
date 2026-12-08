@@ -472,6 +472,9 @@ pub struct Workspace {
     branch_rename: Option<branch_prompt::Rename>,
     /// A `%` message waiting for its branch to be named and made.
     branch_pending: Option<branch_prompt::Pending>,
+    /// The branch `%` messages start theirs from, when picked; otherwise the
+    /// one checked out.
+    branch_base: Option<String>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
@@ -840,6 +843,7 @@ impl Workspace {
             turn_stage: Rc::default(),
             turn_revert_armed: None,
             branch_pending: None,
+            branch_base: None,
             branch_naming: None,
             branch_rename: None,
             steer_override: None,

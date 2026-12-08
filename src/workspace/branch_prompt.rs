@@ -1,7 +1,8 @@
 //! A message that starts with `%` runs on a new branch: the default agent
 //! names it from the message (`feat-user-authentication`, `fix-pin-sheet-failure`),
 //! the thread's checkout switches to it, and then the message is sent. While
-//! typing, a chip above the composer shows a quick guess at the name.
+//! typing, a chip above the composer shows a quick guess at the name and the
+//! branch it starts from, which is pulled first so the new one starts current.
 use super::ui::*;
 use super::*;
 use crate::{git, icons::Glyph};
@@ -173,7 +174,18 @@ pub(super) struct Pending {
     title: String,
     shown: String,
     text: String,
+    /// The branch it starts from, being brought up to date first.
+    base: Option<String>,
     _task: Task<()>,
+}
+
+/// How bringing the base up to date went, for the note once the branch is made.
+fn base_note(base: &str, updated: &Result<git::Updated, String>) -> Option<String> {
+    match updated {
+        Ok(git::Updated::Pulled(n)) => Some(format!("Pulled {n} new commit{} into {base} first.", if *n == 1 { "" } else { "s" })),
+        Ok(_) => None,
+        Err(error) => Some(format!("Couldn't update {base} first, so it starts from your copy: {}", error.lines().next().unwrap_or(error))),
+    }
 }
 
 impl Workspace {
@@ -278,27 +290,43 @@ impl Workspace {
                 guess(&message)
             }
         };
+        // Where it starts: the branch picked, else the one checked out, pulled
+        // first so the new branch starts from what the remote has.
+        let base = self.branch_base_for(&dir);
+        let job_base = base.clone();
         let task = if worktree {
             // In a worktree of its own, with a thread of its own there.
             let folder = self.current_project().path.clone();
             cx.spawn(async move |this, cx| {
-                let made = cx.background_executor().spawn(async move { git::new_worktree_branch(&dir, &name) }).await;
-                let _ = this.update(cx, |s, cx| s.worktree_made(id, folder, made, cx));
+                let (made, note) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let note = job_base.as_deref().and_then(|b| base_note(b, &git::update_branch(&dir, b)));
+                        (git::new_worktree_branch(&dir, &name, job_base.as_deref()), note)
+                    })
+                    .await;
+                let _ = this.update(cx, |s, cx| s.worktree_made(id, folder, made, note, cx));
             })
         } else {
             cx.spawn(async move |this, cx| {
-                let made = cx.background_executor().spawn(async move { git::new_branch(&dir, &name) }).await;
-                let _ = this.update(cx, |s, cx| s.branch_made(id, made, cx));
+                let (made, note) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let note = job_base.as_deref().and_then(|b| base_note(b, &git::update_branch(&dir, b)));
+                        (git::new_branch(&dir, &name, job_base.as_deref()), note)
+                    })
+                    .await;
+                let _ = this.update(cx, |s, cx| s.branch_made(id, made, note, cx));
             })
         };
-        self.branch_pending = Some(Pending { thread: id, draft, title, shown, text, _task: task });
+        self.branch_pending = Some(Pending { thread: id, draft, title, shown, text, base, _task: task });
         self.clear_composer = true;
         cx.notify();
     }
 
     /// The branch for a `%` message is made, or couldn't be: send the
     /// message on it, or give the text back to try again.
-    fn branch_made(&mut self, thread: usize, made: Result<String, String>, cx: &mut Context<Self>) {
+    fn branch_made(&mut self, thread: usize, made: Result<String, String>, note: Option<String>, cx: &mut Context<Self>) {
         let Some(pending) = self.branch_pending.take().filter(|p| p.thread == thread) else { return };
         self.git_revision += 1;
         self.refresh_git(cx);
@@ -307,7 +335,11 @@ impl Workspace {
                 if let Some(rename) = self.branch_rename.as_mut().filter(|r| r.thread == thread) {
                     rename.branch = name.clone();
                 }
-                self.show_notice(super::toast::ToastKind::Success, format!("On new branch {name}"), Some("Your message was sent on it.".into()), None, cx);
+                let detail = match note {
+                    Some(note) => format!("{note} Your message was sent on it."),
+                    None => "Your message was sent on it.".into(),
+                };
+                self.show_notice(super::toast::ToastKind::Success, format!("On new branch {name}"), Some(detail.into()), None, cx);
                 self.send_prompt(thread, pending.title, pending.shown, pending.text, cx);
             }
             Err(error) => {
@@ -321,7 +353,7 @@ impl Workspace {
 
     /// The worktree for a `%%` message is made, or couldn't be: start a
     /// thread in it and send the message there, or give the text back.
-    fn worktree_made(&mut self, thread: usize, folder: Option<PathBuf>, made: Result<(PathBuf, String), String>, cx: &mut Context<Self>) {
+    fn worktree_made(&mut self, thread: usize, folder: Option<PathBuf>, made: Result<(PathBuf, String), String>, note: Option<String>, cx: &mut Context<Self>) {
         let Some(pending) = self.branch_pending.take().filter(|p| p.thread == thread) else { return };
         match (made, folder) {
             (Ok((path, name)), Some(folder)) => {
@@ -332,7 +364,11 @@ impl Workspace {
                     rename.dir = path;
                     rename.branch = name.clone();
                 }
-                self.show_notice(super::toast::ToastKind::Success, format!("New worktree on {name}"), Some("Your message was sent in a new thread there.".into()), None, cx);
+                let detail = match note {
+                    Some(note) => format!("{note} Your message was sent in a new thread there."),
+                    None => "Your message was sent in a new thread there.".into(),
+                };
+                self.show_notice(super::toast::ToastKind::Success, format!("New worktree on {name}"), Some(detail.into()), None, cx);
                 self.send_prompt(new, pending.title, pending.shown, pending.text, cx);
             }
             (Ok(_), None) => {
@@ -348,6 +384,59 @@ impl Workspace {
         self.git_revision += 1;
         self.refresh_git(cx);
         cx.notify();
+    }
+
+    /// What Git last said about checkout `dir`, else about the folder on show.
+    fn snapshot_of(&self, dir: &Path) -> Option<&git::Snapshot> {
+        let seen = self.git_snapshots.values().filter_map(|s| s.as_ref().ok());
+        seen.into_iter().find(|s| super::git_panel::same_dir(&s.root, dir)).or(self.git_snapshot())
+    }
+
+    /// The branch a `%` message in checkout `dir` starts from: the one picked
+    /// while it's still there, else the one checked out. `None` when detached.
+    fn branch_base_for(&self, dir: &Path) -> Option<String> {
+        let snapshot = self.snapshot_of(dir);
+        let picked = self.branch_base.clone().filter(|b| snapshot.is_none_or(|s| s.local_branches.contains(b)));
+        picked.or_else(|| snapshot.map(|s| s.branch.clone()).filter(|b| !b.is_empty() && b != "HEAD"))
+    }
+
+    /// "from main ▾" on the `%` chip: the branch the new one starts from, and
+    /// a list of the others to start from instead.
+    fn branch_base_picker(&self, colors: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let dir = self.current_thread().and_then(|t| self.thread_checkout(self.project, t))?;
+        let base = self.branch_base_for(&dir)?;
+        let trigger = row()
+            .id("branch-base")
+            .flex_shrink_0()
+            .gap(px(3.))
+            .px(px(5.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_color(rgb(colors.muted))
+            .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+            .child("from")
+            .child(div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(base.clone()))
+            .child(icon(IconName::ChevronDown).size(px(10.)))
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("The branch to start from; it's pulled first").build(w, cx));
+        Some(self.popover_trigger("branch-base", trigger, Corner::BottomLeft, 260., Some("Start from a branch…"), move |s, weak, _| {
+            use crate::menu::{Entry, Item};
+            let Some(snapshot) = s.snapshot_of(&dir) else { return Vec::new() };
+            let mut entries = vec![Entry::Label("Start the new branch from".into())];
+            for branch in &snapshot.local_branches {
+                let (weak, pick) = (weak.clone(), branch.clone());
+                let mut item = Item::new(branch.clone()).icon(Glyph::Branch).checked(*branch == base);
+                if *branch == snapshot.branch {
+                    item = item.detail("checked out");
+                }
+                entries.push(Entry::Item(item.on_click(move |_, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        s.branch_base = Some(pick.clone());
+                        cx.notify();
+                    });
+                })));
+            }
+            entries
+        }, cx))
     }
 
     /// Rename the branch made for a `%` message to one of the agent's names.
@@ -392,8 +481,11 @@ impl Workspace {
         let mark = |working: bool| if working { spinner(colors).into_any_element() } else { icon(Glyph::Branch).size(px(12.)).text_color(rgb(colors.blue)).into_any_element() };
         let mono = |text: String| div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(text);
         if let Some(p) = self.branch_pending.as_ref().filter(|p| Some(p.thread) == current) {
-            let _ = p;
-            return Some(chip(row()).child(mark(true)).child(label(colors, "Making the branch, and switching to it or opening a worktree…")));
+            let doing = match &p.base {
+                Some(base) => format!("Pulling {base}, then making the branch from it…"),
+                None => "Making the branch, and switching to it or opening a worktree…".into(),
+            };
+            return Some(chip(row()).child(mark(true)).child(label(colors, doing)));
         }
         // A message being typed with `%`.
         if let Some(message) = self.branch_message(cx) {
@@ -439,6 +531,7 @@ impl Workspace {
                 chip(row())
                     .child(mark(working))
                     .child(mono(name))
+                    .children(self.branch_base_picker(colors, cx))
                     .child(div().flex_1().min_w_0().truncate().text_color(rgb(colors.muted)).child(note))
                     .child(switch),
             );

@@ -1545,7 +1545,7 @@ pub fn revert_turn(root: &Path, start: &str, end: &str) -> Result<Vec<PathBuf>, 
 /// Start branch `wanted` (or `wanted-2`, `-3`… when taken) at `HEAD` in the
 /// checkout `dir` is in, and switch to it, carrying uncommitted changes along.
 /// Returns the name it got.
-pub fn new_branch(dir: &Path, wanted: &str) -> Result<String, String> {
+pub fn new_branch(dir: &Path, wanted: &str, from: Option<&str>) -> Result<String, String> {
     let top = run(dir, &["rev-parse", "--show-toplevel"])?;
     let root = path(top.trim_ascii_end());
     let taken = |name: &str| run(&root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{name}")]).is_ok();
@@ -1553,14 +1553,20 @@ pub fn new_branch(dir: &Path, wanted: &str) -> Result<String, String> {
         .map(|n| if n == 1 { wanted.to_owned() } else { format!("{wanted}-{n}") })
         .find(|n| !taken(n))
         .ok_or("Every name like this one is taken.")?;
-    checked(command(&root).args(["switch", "-q", "-c"]).arg(&name).output())?;
+    let mut cmd = command(&root);
+    cmd.args(["switch", "-q", "-c"]).arg(&name);
+    // `--no-track`: the new branch is pushed to its own name later, not to its base's.
+    if let Some(base) = from {
+        cmd.args(["--no-track", "--end-of-options", base]);
+    }
+    checked(cmd.output())?;
     Ok(name)
 }
 
-/// Start branch `wanted` (numbered when taken) at `HEAD` in a new worktree
-/// under `~/.chat/worktrees`, for the repository `dir` is in. Returns where
-/// it is and the name it got.
-pub fn new_worktree_branch(dir: &Path, wanted: &str) -> Result<(PathBuf, String), String> {
+/// Start branch `wanted` (numbered when taken) at `from` (or `HEAD`) in a new
+/// worktree under `~/.chat/worktrees`, for the repository `dir` is in. Returns
+/// where it is and the name it got.
+pub fn new_worktree_branch(dir: &Path, wanted: &str, from: Option<&str>) -> Result<(PathBuf, String), String> {
     let top = run(dir, &["rev-parse", "--show-toplevel"])?;
     let root = path(top.trim_ascii_end());
     let main = run(&root, &["worktree", "list", "--porcelain"])
@@ -1573,8 +1579,93 @@ pub fn new_worktree_branch(dir: &Path, wanted: &str) -> Result<(PathBuf, String)
         .find(|n| !taken(n))
         .ok_or("Every name like this one is taken.")?;
     let place = worktree_path(&main, &name).ok_or("No home folder to put the worktree in.")?;
-    add_worktree(&root, &place, &name, true)?;
+    match from {
+        Some(base) => {
+            if let Some(parent) = place.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut cmd = command(&root);
+            cmd.args(["worktree", "add", "-q", "--no-track", "-b"]).arg(&name).arg(&place).args(["--end-of-options", base]);
+            checked(cmd.output())?;
+        }
+        None => add_worktree(&root, &place, &name, true)?,
+    }
     Ok((place, name))
+}
+
+/// Bring the branch checked out in `dir` up to date (see `update_branch`),
+/// returning its name with what happened. Detached, there's nothing to do.
+pub fn update_checked_out(dir: &Path) -> Result<(String, Updated), String> {
+    let head = run(dir, &["symbolic-ref", "-q", "--short", "HEAD"]).map_err(|_| "Nothing is checked out on a branch.".to_string())?;
+    let branch = String::from_utf8_lossy(head.trim_ascii_end()).into_owned();
+    update_branch(dir, &branch).map(|u| (branch, u))
+}
+
+/// What bringing a branch up to date did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Updated {
+    /// It follows no remote branch, so there's nothing to bring in.
+    Untracked,
+    /// It already had everything its remote has.
+    Current,
+    /// It moved forward by this many commits.
+    Pulled(usize),
+}
+
+/// Bring local `branch` up to date with the remote branch it follows: fetch,
+/// then move it forward, only when that needs no merge. Checked out (here or
+/// in another worktree), it moves there with its files; otherwise only the
+/// branch moves. Nothing asks for a password; a branch with commits of its
+/// own that the remote lacks is left as it is, with an error saying so.
+pub fn update_branch(dir: &Path, branch: &str) -> Result<Updated, String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let local = format!("refs/heads/{branch}");
+    let Ok(upstream) = run(&root, &["rev-parse", "--symbolic-full-name", &format!("{branch}@{{upstream}}")]) else {
+        return Ok(Updated::Untracked);
+    };
+    let upstream = String::from_utf8_lossy(upstream.trim_ascii_end()).into_owned();
+    let Ok(remote) = run(&root, &["config", &format!("branch.{branch}.remote")]) else { return Ok(Updated::Untracked) };
+    let remote = String::from_utf8_lossy(remote.trim_ascii_end()).into_owned();
+    // A branch following another local branch (remote ".") has nothing to fetch.
+    if remote != "." {
+        let mut cmd = command(&root);
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never")
+            .args(["-c", "core.askPass=", "fetch", "--quiet", "--end-of-options", &remote]);
+        checked(cmd.output())?;
+    }
+    let count = |range: String| -> Result<usize, String> {
+        let out = run(&root, &["rev-list", "--count", &range])?;
+        String::from_utf8_lossy(out.trim_ascii_end()).parse().map_err(|_| "Git gave an odd count.".to_string())
+    };
+    let behind = count(format!("{local}..{upstream}"))?;
+    if behind == 0 {
+        return Ok(Updated::Current);
+    }
+    if count(format!("{upstream}..{local}"))? > 0 {
+        return Err(format!("{branch} has commits its remote doesn't, so it wasn't updated."));
+    }
+    // Where it's checked out, if anywhere: its files move with it there.
+    let checkout = run(&root, &["worktree", "list", "--porcelain"])
+        .ok()
+        .and_then(|out| parse_worktrees(&out).into_iter().find(|w| w.branch.as_deref() == Some(branch)).map(|w| w.path));
+    match checkout {
+        Some(at) => {
+            let mut cmd = joining(&at);
+            cmd.args(["merge", "--ff-only", "-q", "--end-of-options", &upstream]);
+            checked(cmd.output())?;
+        }
+        None => {
+            let old = run(&root, &["rev-parse", "--verify", "-q", &local])?;
+            let new = run(&root, &["rev-parse", "--verify", "-q", &upstream])?;
+            let (old, new) = (String::from_utf8_lossy(old.trim_ascii_end()).into_owned(), String::from_utf8_lossy(new.trim_ascii_end()).into_owned());
+            run(&root, &["update-ref", "-m", "chat: update from upstream", &local, &new, &old])?;
+        }
+    }
+    Ok(Updated::Pulled(behind))
 }
 
 /// Rename branch `from` to `to` in the checkout `dir` is in; the files and
@@ -2493,6 +2584,31 @@ mod tests {
         operate(&other.0, Operation::Push).unwrap();
         drop(other);
         (r, remote)
+    }
+    #[test]
+    fn updates_a_branch_from_its_remote_wherever_it_is() {
+        // Checked out here: its files move with it.
+        let (r, _remote) = diverged(None);
+        let branch = snapshot(&r.0).unwrap().branch;
+        assert_eq!(update_branch(&r.0, &branch), Ok(Updated::Pulled(1)));
+        assert!(r.0.join("b").exists(), "the files came in");
+        assert_eq!(update_branch(&r.0, &branch), Ok(Updated::Current));
+        // Not checked out: only the branch moves, and a new branch can start there.
+        let (r, _remote) = diverged(None);
+        run(&r.0, &["switch", "-q", "-c", "side"]).unwrap();
+        assert_eq!(update_branch(&r.0, &branch), Ok(Updated::Pulled(1)));
+        assert!(!r.0.join("b").exists(), "what's checked out stays as it is");
+        let name = new_branch(&r.0, "feat-x", Some(&branch)).unwrap();
+        assert_eq!(snapshot(&r.0).unwrap().branch, name);
+        assert!(r.0.join("b").exists(), "the new branch starts from the updated one");
+        assert!(run(&r.0, &["rev-parse", "--verify", "-q", "feat-x@{upstream}"]).is_err(), "and doesn't follow it");
+        assert_eq!(update_branch(&r.0, "side"), Ok(Updated::Untracked));
+        // Commits of its own: left alone.
+        let (r, _remote) = diverged(None);
+        r.write("c", "mine\n");
+        r.stage("c");
+        r.commit();
+        assert!(update_branch(&r.0, &branch).is_err());
     }
     #[test]
     fn pulls_what_a_fetch_found() {
