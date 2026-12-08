@@ -33,6 +33,20 @@
     post({ kind: "console", level: "error", text: `Unhandled rejection: ${show(e.reason)}` });
   });
 
+  // ── Moves within the page: a router's, or a hash's ────────────────────────
+  // No page load comes of these, so the app is told to read the address again.
+  const moved = () => post({ kind: "moved" });
+  for (const method of ["pushState", "replaceState"]) {
+    const original = history[method];
+    history[method] = function (...args) {
+      const result = original.apply(this, args);
+      moved();
+      return result;
+    };
+  }
+  window.addEventListener("popstate", moved);
+  window.addEventListener("hashchange", moved);
+
   // ── Annotating: pick an element, say what should change ───────────────────
   // Everything drawn lives in a closed shadow root, so the page's styles
   // can't reach it and its scripts can't see it.

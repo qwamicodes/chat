@@ -38,6 +38,12 @@ anything that stacks lines by their size accounts for them.
   and take clicks in the same frame), and paint draws them clipped to the editor.
 - Line backgrounds are painted with the active line's.
 
+## `src/input/search.rs`, `src/input/input.rs`
+
+The editor's find panel is a small bar floating over the editor's top right
+corner (drawn after the text in `render_editor`), styled as the chat's find
+bar is, rather than a strip across the top that covers the first line.
+
 ## `src/input/indent.rs`
 
 Indent guides start below a line's blocks.
@@ -55,6 +61,14 @@ Indent guides start below a line's blocks.
 The browser tab's native view gets its edges rounded inward to whole device
 pixels in `prepaint`, so a fractional panel width can't make it cover the
 pixel of whatever is beside it.
+
+On macOS the WKWebView is moved into a plain host view of its own (`Host`),
+which is what gets placed, shown and hidden. `set_scale` lays the page out
+larger than the host and draws it scaled down (the host's bounds are scaled),
+for the browser's screen-size presets: the page keeps its true size and
+devicePixelRatio, and AppKit maps clicks through the scale. `place` and
+`set_native_visible` go through the host too. objc2, objc2-app-kit and
+objc2-core-foundation are added (macOS, behind `webview`) for it.
 
 ## `src/lib.rs`
 

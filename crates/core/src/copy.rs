@@ -1,4 +1,5 @@
-//! Copying files dropped from Finder into a project's folders.
+//! Copying files dropped from Finder into a project's folders, and moving
+//! the project's own between them.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,29 @@ pub fn copy_into(source: &Path, dir: &Path) -> io::Result<PathBuf> {
     let target = free_name(dir, Path::new(name));
     copy_tree(source, &target)?;
     Ok(target)
+}
+
+/// Move `source` — a file, link or whole folder — into `dir`, under its own
+/// name. Nothing there is ever replaced: a name already taken is an error.
+/// Returns where it went.
+pub fn move_into(source: &Path, dir: &Path) -> io::Result<PathBuf> {
+    let name = source.file_name().ok_or_else(|| io::Error::other("That has no name to move under."))?;
+    if dir.starts_with(source) {
+        return Err(io::Error::other("A folder can't be moved into itself."));
+    }
+    let target = dir.join(name);
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(io::Error::other(format!("{} is already there.", name.to_string_lossy())));
+    }
+    let moved = match fs::rename(source, &target) {
+        // Another volume: copied across, then the original goes.
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_tree(source, &target)?;
+            if fs::symlink_metadata(source)?.is_dir() { fs::remove_dir_all(source) } else { fs::remove_file(source) }
+        }
+        other => other,
+    };
+    moved.map(|()| target)
 }
 
 /// `name` in `dir`, or the first "name N.ext" there that isn't taken.
@@ -68,6 +92,22 @@ mod tests {
         assert_eq!(fs::read_to_string(into.join("notes 2.md")).unwrap(), "hi");
         // Dropped back where it came from: a copy beside it.
         assert_eq!(copy_into(&into.join("notes.md"), &into).unwrap(), into.join("notes 3.md"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn moves_a_file_or_folder_without_replacing() {
+        let base = temp("move");
+        fs::create_dir_all(base.join("a/inner")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::write(base.join("a/notes.md"), "hi").unwrap();
+        fs::write(base.join("b/notes.md"), "kept").unwrap();
+        assert!(move_into(&base.join("a/notes.md"), &base.join("b")).is_err(), "the name is taken");
+        assert_eq!(fs::read_to_string(base.join("b/notes.md")).unwrap(), "kept");
+        assert!(move_into(&base.join("a"), &base.join("a/inner")).is_err(), "not into itself");
+        assert_eq!(move_into(&base.join("a"), &base.join("b")).unwrap(), base.join("b/a"));
+        assert_eq!(fs::read_to_string(base.join("b/a/notes.md")).unwrap(), "hi");
+        assert!(!base.join("a").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

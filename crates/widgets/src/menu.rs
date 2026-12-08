@@ -184,6 +184,15 @@ impl Menu {
             .collect();
         (labels, self.sub.as_ref().map(|(_, m)| m.read(cx).labels(cx).0))
     }
+
+    /// Pick the item labelled `label`, as a click on it would; whether it could be picked.
+    pub fn pick(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let index = self.visible(cx).iter().position(|e| matches!(e, Entry::Item(i) if i.label.as_ref() == label && !i.disabled));
+        if let Some(index) = index {
+            self.activate(index, window, cx);
+        }
+        index.is_some()
+    }
 }
 
 impl Menu {
@@ -405,7 +414,7 @@ impl Render for Menu {
             .flex()
             .flex_col()
             .max_h(px(360.))
-            .overflow_y_scroll()
+            .overflow_y_scroll().map(crate::ui::own_axis)
             .p(px(4.));
         let empty = entries.is_empty();
         // The open submenu, once its item has been drawn somewhere to open beside.

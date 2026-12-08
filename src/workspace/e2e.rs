@@ -843,15 +843,16 @@ fn offers_other_editors(cx: &mut TestAppContext) {
         d.settle();
         row.center()
     };
-    // The menu's top-left corner is where it was opened; its first row, Open
-    // with, sits just inside. Hovering it opens its submenu.
+    // The menu's top-left corner is where it was opened; Open with is its
+    // third row, under the two that make new files and a rule. Hovering it
+    // opens its submenu.
     let hover_first = |d: &mut Driver, at: Point<Pixels>| {
-        d.cx.simulate_mouse_move(at + point(px(40.), px(18.)), None, Modifiers::none());
+        d.cx.simulate_mouse_move(at + point(px(40.), px(18. + 2. * 28. + 9.)), None, Modifiers::none());
         d.settle();
     };
     let at = right_click(&mut d, "notes.go");
     let (items, _) = labels(&mut d).expect("a menu on the file");
-    assert_eq!(items, ["Open with", "Reveal in Finder", "Open in new window", "Copy link", "Copy permalink"]);
+    assert_eq!(items, ["New file…", "New folder…", "Open with", "Reveal in Finder", "Open in new window", "Copy link", "Copy permalink", "Move to Trash"]);
     hover_first(&mut d, at);
     let (_, sub) = labels(&mut d).unwrap();
     assert_eq!(sub.expect("the submenu opens"), ["Coder [img]", "Jotter"]);
@@ -1011,6 +1012,45 @@ fn edits_and_saves_files(cx: &mut TestAppContext) {
 /// with a change's old lines shown inline on a click; picking lines in the
 /// gutter to add to the chat; blame; the right-click menu.
 #[gpui::test]
+fn finds_in_the_file_showing(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let main_rs = project.join("src/main.rs");
+    let opened = main_rs.clone();
+    d.act(move |s, cx| s.open(TabKind::File(opened), cx));
+    d.wait("the editor", 10, |d| d.read(|s| s.editing(&main_rs)));
+    d.settle();
+    // The editor doesn't have the keys yet: ⌘ F is still the file's.
+    d.cx.update(|window, cx| ws.read(cx).focus.focus(window));
+    d.keys("cmd-f");
+    d.settle();
+    assert_eq!(d.active(), TabKind::File(main_rs.clone()), "⌘ F left the file for the chat");
+    assert!(!d.read(|s| s.thread_find_open), "⌘ F in a file opened the thread's find");
+    let editor = d.read(|s| s.edits[&main_rs].input.clone());
+    let (inside, on_text) = d.cx.update(|window, cx| {
+        let handle = gpui::Focusable::focus_handle(editor.read(cx), cx);
+        (handle.contains_focused(window, cx), handle.is_focused(window))
+    });
+    assert!(inside && !on_text, "the editor's find didn't take the keys: inside {inside}, on the text {on_text}");
+    // A bar over the editor's corner, not a strip across it.
+    let bar = d.cx.debug_bounds("search-panel").expect("the editor's find bar");
+    let pane = d.cx.debug_bounds("file-editor").expect("the editor");
+    assert!(bar.size.width < pane.size.width && bar.right() < pane.right() && bar.right() > pane.center().x, "{bar:?} in {pane:?}");
+    assert!(bar.top() > pane.top() && bar.size.height < px(40.), "{bar:?} in {pane:?}");
+    // In the chat it's the thread's, as before.
+    d.keys("escape");
+    d.act(|s, cx| s.open(TabKind::Chat, cx));
+    d.settle();
+    d.cx.update(|window, cx| ws.read(cx).composer.clone().update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("cmd-f");
+    assert!(d.read(|s| s.thread_find_open));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+#[gpui::test]
 fn decorates_the_editor(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
@@ -1089,6 +1129,40 @@ fn decorates_the_editor(cx: &mut TestAppContext) {
     d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
     d.settle();
     assert_eq!(d.read(|s| s.popup_anchor), Some("code-menu"));
+    let labels = |d: &mut Driver| {
+        let ws = d.ws.clone();
+        d.cx.update(|_, cx| ws.read(cx).popup.clone().map(|m| m.read(cx).labels(cx).0)).unwrap_or_default()
+    };
+    let menu = labels(&mut d);
+    assert_eq!(menu[..4], ["Cut", "Copy", "Paste", "Select All"], "the edits lead the menu: {menu:?}");
+    assert!(menu.iter().any(|l| l == "Copy link to line"), "the links follow: {menu:?}");
+    d.keys("escape");
+
+    // Its edits work on the editor's text, and the caret stays in the editor.
+    let input = d.read(|s| s.edits[&main_rs].input.clone());
+    let text = |d: &mut Driver| d.cx.update(|_, cx| input.read(cx).value().to_string());
+    let before = text(&mut d);
+    d.cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    let pick = |d: &mut Driver, label: &str| {
+        d.cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        d.cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        d.settle();
+        // Down to the item among those that can be picked.
+        let ws = d.ws.clone();
+        let menu = d.cx.update(|_, cx| ws.read(cx).popup.clone().expect("the menu is open"));
+        let steps = d.cx.update(|window, cx| menu.update(cx, |m, cx| m.pick(label, window, cx)));
+        assert!(steps, "{label} can be picked");
+        d.settle();
+        assert!(d.read(|s| s.popup.is_none()), "{label} closes the menu");
+    };
+    pick(&mut d, "Select All");
+    pick(&mut d, "Cut");
+    assert_eq!(text(&mut d), "", "all of it was cut");
+    assert_eq!(d.cx.read_from_clipboard().and_then(|c| c.text()), Some(before.clone()));
+    pick(&mut d, "Paste");
+    assert_eq!(text(&mut d), before, "and pasted back");
+    d.keys("x");
+    assert_eq!(text(&mut d), format!("{before}x"), "typing goes on in the editor");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -1610,60 +1684,6 @@ fn answers_the_agents_questions(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// A long thread lays out only its latest page. "Show earlier" brings in the
-/// page before without moving what you were reading, and find, which looks
-/// through what's laid out, gets the whole thread.
-#[gpui::test]
-fn a_long_thread_shows_its_latest_page_first(cx: &mut TestAppContext) {
-    use crate::model::Block;
-    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
-    let (project, config) = fixture();
-    let mut d = boot(cx, &config);
-    d.settle();
-    let ws = d.ws.clone();
-    d.cx.update(|window, cx| {
-        ws.update(cx, |s, cx| {
-            s.composer.update(cx, |c, cx| c.set_value("hello", window, cx));
-            s.submit(&super::Submit, window, cx);
-        })
-    });
-    // The stand-in agent stops to ask before its edit; nothing more comes until then.
-    d.wait("the agent to ask", 30, |d| {
-        d.read(|s| s.current_thread().is_some_and(|t| t.blocks.iter().any(|b| matches!(b, Block::Permission(_)))))
-    });
-    d.act(|s, _| {
-        let t = s.current_thread_mut().unwrap();
-        for n in 0..400 {
-            t.blocks.push(Block::Text(format!("Paragraph number {n} of a long thread.")));
-        }
-    });
-    let (id, len) = d.read(|s| s.current_thread().map(|t| (t.id, t.blocks.len())).unwrap());
-    let from = |d: &mut Driver| d.read(|s| s.shown_from.borrow().get(&id).copied());
-    assert_eq!(from(&mut d), Some(len - super::transcript::PAGE), "opens on its latest page");
-    // Scrolled up to the top of the page, where the button is; the earlier
-    // page then comes in above what's being read.
-    d.act(|s, _| {
-        s.follow = false;
-        s.transcript.set_offset(point(px(0.), px(0.)));
-    });
-    let button = d.cx.debug_bounds("show-earlier").expect("a way to the earlier blocks");
-    let range = d.read(|s| s.transcript.max_offset().height);
-    let at = d.read(|s| s.transcript.offset().y);
-    d.cx.simulate_click(button.center(), Modifiers::none());
-    d.settle();
-    d.settle();
-    assert_eq!(from(&mut d), Some(len - 2 * super::transcript::PAGE), "a page further back");
-    let grew = d.read(|s| s.transcript.max_offset().height) - range;
-    assert!(grew > px(0.), "the earlier blocks are laid out");
-    let moved = d.read(|s| s.transcript.offset().y) - (at - grew);
-    assert!(moved.abs() < px(2.), "the view stays on what was being read (off by {moved:?})");
-    // Find gets everything.
-    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.open_thread_find(window, cx)));
-    d.settle();
-    assert_eq!(from(&mut d), Some(0), "the whole thread, so nothing is left to show");
-    let _ = std::fs::remove_dir_all(project.parent().unwrap());
-}
-
 /// The question card answers from the keyboard: it takes the keys when it
 /// shows, arrows and Space choose, Tab moves into the "Other" box (where Space
 /// types), and ⌘ Enter sends it all and hands the keys back to the composer.
@@ -1869,6 +1889,91 @@ fn finds_text_in_the_thread(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A long thread lays out only the rows in view: it opens at its end and
+/// stays there as output streams in; scrolled back, it holds its place as more
+/// comes; and find reaches a match far out of view, scrolling it in.
+#[gpui::test]
+fn a_long_thread_lays_out_only_what_is_in_view(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let blocks = 1200;
+    d.act(|s, cx| {
+        s.start_thread(cx);
+        let thread = s.current_thread_mut().unwrap();
+        thread.blocks.push(Block::User(Message { text: "Tell me everything".into(), at: None }));
+        for n in 1..blocks {
+            let line = if n == 7 { "The lighthouse keeper woke.".to_string() } else { format!("Paragraph {n} says nothing much.") };
+            thread.blocks.push(Block::Text(line));
+        }
+    });
+    d.settle();
+    let laid_out = |d: &mut Driver, block: usize| d.read(|s| s.selection.borrow().laid_out(block));
+    let drawn = |d: &mut Driver| d.read(|s| (0..s.current_thread().unwrap().blocks.len()).filter(|b| s.selection.borrow().laid_out(*b)).count());
+    assert!(laid_out(&mut d, blocks - 1), "it opens at its end");
+    assert!(!laid_out(&mut d, 0), "the start isn't laid out");
+    assert!(drawn(&mut d) < 100, "only what's in view is laid out, not {}", drawn(&mut d));
+
+    // Pinned to the end, new output stays in view.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("And one more thing.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, blocks), "the end is followed");
+
+    // Scrolled back to the start, more output doesn't move the view.
+    d.act(|s, cx| {
+        s.follow = false;
+        s.transcript.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    d.settle();
+    assert!(laid_out(&mut d, 0) && !laid_out(&mut d, blocks), "the start is in view");
+    let at = d.read(|s| s.transcript.offset().y);
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("Still going.".into()));
+        cx.notify();
+    });
+    d.settle();
+    assert_eq!(d.read(|s| s.transcript.offset().y), at, "the view holds its place");
+    assert!(laid_out(&mut d, 0));
+
+    // Find counts matches never laid out, and steps to them.
+    d.act(|s, cx| {
+        s.current_thread_mut().unwrap().blocks.push(Block::Text("A lighthouse at the very end.".into()));
+        cx.notify();
+    });
+    d.settle();
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.focus(window, cx)));
+    d.keys("cmd-f");
+    d.keys("l i g h t h o u s e");
+    d.settle();
+    let count = |d: &mut Driver| d.read(|s| s.thread_find_count());
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "both matches, the one in view current");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(1), 2)));
+    let last = d.read(|s| s.current_thread().unwrap().blocks.len() - 1);
+    assert!(laid_out(&mut d, last), "the far match is scrolled in");
+    let shown = d.read(|s| {
+        let selection = s.selection.borrow();
+        let current = selection.find.as_ref().and_then(|f| f.current).unwrap();
+        let (at, _) = selection.position(current).unwrap();
+        let view = s.transcript.bounds();
+        current.0.0 == last && at.y >= view.top() && at.y <= view.bottom()
+    });
+    assert!(shown, "and lit in view");
+    d.keys("enter");
+    d.settle();
+    assert_eq!(count(&mut d), Some((Some(0), 2)), "wrapping back to the start");
+    assert!(laid_out(&mut d, 7));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// After a restart, only the thread on show has its blocks read in; another
 /// is read when opened, and let go of again once put away and saved.
 #[gpui::test]
@@ -1911,6 +2016,48 @@ fn threads_load_when_opened(cx: &mut TestAppContext) {
         s.save_now();
     });
     assert!(loaded(&mut d).contains(&("older".into(), false)), "put away and saved: let go of");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A restart opens on the project and thread that were on show, not the
+/// first project's latest thread.
+#[gpui::test]
+fn restart_resumes_the_last_project_and_thread(cx: &mut TestAppContext) {
+    use crate::model::{Block, Message};
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        for (n, at) in [("older", 1_000), ("newer", 2_000)] {
+            d.act(|s, _| {
+                s.next_thread += 1;
+                let mut t = crate::model::Thread::new(s.next_thread, 0);
+                t.title = n.into();
+                t.blocks.push(Block::User(Message { text: format!("the {n} one").into(), at: Some(at) }));
+                t.mark_active(at);
+                s.projects[s.project].threads.push(t);
+            });
+        }
+        d.act(|s, cx| {
+            s.save_now();
+            let older = s.current_project().threads.iter().position(|t| t.title.as_ref() == "older").unwrap();
+            s.select_thread(older, cx);
+        });
+    }
+    let place = |d: &mut Driver| d.read(|s| (s.project, s.current_thread().map(|t| t.title.to_string())));
+    {
+        let mut d = boot(cx, &config);
+        d.settle();
+        let (at, title) = place(&mut d);
+        assert_eq!(title.as_deref(), Some("older"), "the thread that was on show, not the latest");
+        assert!(d.read(|s| s.current_project().path.is_some()) && at > 0);
+        // Chats, on a thread never written to.
+        d.act(|s, cx| s.select_project(0, cx));
+    }
+    let mut d = boot(cx, &config);
+    d.settle();
+    assert_eq!(place(&mut d).0, 0, "the project that was on show");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2246,6 +2393,189 @@ fn drags_files_into_folders(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A new file is named in a field by where it was asked for; a path makes the
+/// folders on the way, and the file opens. A taken name keeps the field open.
+#[gpui::test]
+fn makes_files_and_folders_from_the_files_page(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.act(|s, cx| {
+        s.side = super::Side::Files;
+        s.side_open = true;
+        cx.notify();
+    });
+    d.settle();
+    // The header's plus, with no file showing: at the top of the project.
+    let plus = d.cx.debug_bounds("new-file").expect("a New file button in the header");
+    d.cx.simulate_click(plus.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.creating.clone()), Some((project.clone(), false)));
+    assert!(d.cx.debug_bounds("create-file").is_some(), "the name field shows");
+    d.cx.simulate_input("ui/button.rs");
+    d.keys("enter");
+    let made = project.join("ui/button.rs");
+    assert!(made.is_file(), "the file and its folder are made");
+    assert!(d.read(|s| s.creating.is_none()));
+    assert_eq!(d.active(), TabKind::File(made.clone()), "and it opens");
+    assert!(d.read(|s| s.expanded.contains(&project.join("ui"))), "its folder is open in the tree");
+    assert!(d.cx.debug_bounds("file-row:button.rs").is_some(), "where it shows");
+
+    // The same name again: nothing is replaced, and the field stays.
+    std::fs::write(&made, "kept").unwrap();
+    let ws = d.ws.clone();
+    let ui = project.join("ui");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.start_create(ui, false, point(px(300.), px(200.)), window, cx)));
+    d.settle();
+    d.cx.simulate_input("button.rs");
+    d.keys("enter");
+    assert!(d.read(|s| s.creating.is_some()), "still asking");
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "kept");
+    // A name that climbs out of the folder isn't one.
+    let input = d.read(|s| s.create_input.clone());
+    d.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("../../escape.rs", window, cx)));
+    d.keys("enter");
+    assert!(d.read(|s| s.creating.is_some()));
+    assert!(!project.parent().unwrap().join("escape.rs").exists());
+    d.keys("escape");
+    assert!(d.read(|s| s.creating.is_none()), "escape lets it go");
+
+    // A folder, from a row's menu.
+    let ws = d.ws.clone();
+    let src = project.join("src");
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.start_create(src, true, point(px(300.), px(200.)), window, cx)));
+    d.settle();
+    d.cx.simulate_input("deep/er");
+    d.keys("enter");
+    assert!(project.join("src/deep/er").is_dir());
+    assert!(d.read(|s| s.expanded.contains(&project.join("src/deep/er"))));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A row dragged onto a folder moves there, and what's open follows: the tab,
+/// its unsaved text and the folders open in the tree.
+#[gpui::test]
+fn drags_a_file_to_another_folder(cx: &mut TestAppContext) {
+    use gpui::MouseButton;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join("lib")).unwrap();
+    let mut d = boot(cx, &config);
+    let (from, to) = (project.join("notes.go"), project.join("lib/notes.go"));
+    let opened = from.clone();
+    d.act(move |s, cx| {
+        s.side = super::Side::Files;
+        s.side_open = true;
+        s.open(TabKind::File(opened), cx);
+    });
+    d.settle();
+    let row = |d: &mut Driver, name: &str| {
+        let key: &'static str = Box::leak(format!("file-row:{name}").into_boxed_str());
+        d.cx.debug_bounds(key).unwrap_or_else(|| panic!("{name} isn't drawn")).center()
+    };
+    let drag = |d: &mut Driver, from: Point<Pixels>, to: Point<Pixels>| {
+        d.cx.simulate_mouse_move(from, None, Modifiers::none());
+        d.cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        d.cx.simulate_mouse_move(from + point(px(0.), px(8.)), Some(MouseButton::Left), Modifiers::none());
+        d.settle();
+        d.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        d.settle();
+    };
+    let (start, end) = (row(&mut d, "notes.go"), row(&mut d, "lib"));
+    drag(&mut d, start, end);
+    assert_eq!(d.read(|s| s.file_drop.as_ref().map(|f| f.target.clone())), Some(project.join("lib")), "over a folder: into it");
+    d.cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert!(to.is_file() && !from.exists(), "the file moved");
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(to.clone()))), "its tab follows");
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(from.clone())) && !s.files.contains_key(&from)));
+    assert!(d.read(|s| matches!(s.files.get(&to), Some(Ok(_)))), "still showing its lines");
+    assert!(d.read(|s| s.expanded.contains(&project.join("lib"))), "the folder it landed in opens");
+
+    // Dropped where it already is: nothing happens.
+    let at = row(&mut d, "notes.go");
+    drag(&mut d, at, at + point(px(4.), px(2.)));
+    d.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    d.settle();
+    assert!(to.is_file());
+
+    // A folder goes with what's inside; a name taken where it lands stays put.
+    let (start, end) = (row(&mut d, "lib"), row(&mut d, "src"));
+    drag(&mut d, start, end);
+    d.cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    d.settle();
+    let moved = project.join("src/lib/notes.go");
+    assert!(moved.is_file(), "the folder moved whole");
+    assert!(d.read(|s| s.tabs.iter().any(|t| t.kind == TabKind::File(moved.clone()))), "the open file inside follows");
+    assert!(d.read(|s| s.expanded.contains(&project.join("src/lib")) && !s.expanded.contains(&project.join("lib"))));
+    std::fs::write(project.join("util.rs"), "top").unwrap();
+    let ws = d.ws.clone();
+    let (clash, src) = (project.join("util.rs"), project.join("src"));
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.move_file(clash, src, window, cx)));
+    assert!(project.join("util.rs").is_file(), "nothing is replaced");
+    assert_ne!(std::fs::read_to_string(project.join("src/util.rs")).unwrap(), "top");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A row of the Files page goes to the Trash from ⌘ ⌫, once confirmed; what
+/// was open on it, or inside it, closes.
+#[gpui::test]
+fn trashes_files_from_the_files_page(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    let notes = project.join("notes.go");
+    let opened = notes.clone();
+    d.act(move |s, cx| {
+        s.side = super::Side::Files;
+        s.side_open = true;
+        s.open(TabKind::File(opened), cx);
+    });
+    d.settle();
+    let row = |d: &mut Driver, name: &str| {
+        let key: &'static str = Box::leak(format!("file-row:{name}").into_boxed_str());
+        d.cx.debug_bounds(key).unwrap_or_else(|| panic!("{name} isn't drawn")).center()
+    };
+    // A click picks the row and gives the page the keys; ⌘ ⌫ asks first.
+    let at = row(&mut d, "notes.go");
+    d.cx.simulate_click(at, Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.file_selected.clone()), Some(notes.clone()));
+    d.keys("cmd-backspace");
+    assert!(d.cx.has_pending_prompt(), "it asks before anything goes");
+    assert!(notes.is_file());
+    d.cx.simulate_prompt_answer("Cancel");
+    d.settle();
+    assert!(notes.is_file(), "Cancel keeps it");
+    d.keys("cmd-backspace");
+    d.cx.simulate_prompt_answer("Move to Trash");
+    d.settle();
+    assert!(!notes.exists(), "the file is gone");
+    assert!(d.read(|s| !s.tabs.iter().any(|t| t.kind == TabKind::File(notes.clone())) && !s.files.contains_key(&notes)), "and its tab");
+    assert!(d.read(|s| !s.listings[&project].iter().any(|e| e.path == notes)), "and its row");
+    assert_eq!(d.read(|s| s.file_selected.clone()), None);
+
+    // A folder goes whole, with the tabs of what's inside.
+    let (src, main) = (project.join("src"), project.join("src/main.rs"));
+    let (folder, inside) = (src.clone(), main.clone());
+    d.act(move |s, cx| {
+        s.toggle_folder(&folder, cx);
+        s.open(TabKind::File(inside), cx);
+    });
+    let gone = src.clone();
+    d.act(move |s, cx| s.trash_path(&gone, Point::default(), cx));
+    assert!(!src.exists());
+    assert!(d.read(|s| !s.tabs.iter().any(|t| matches!(&t.kind, TabKind::File(p) if p.starts_with(&src))) && !s.expanded.contains(&src)));
+    assert_eq!(d.active(), TabKind::Chat);
+
+    // The project's own folder stays.
+    let ws = d.ws.clone();
+    let root = project.clone();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.confirm_trash(root, window, cx)));
+    assert!(!d.cx.has_pending_prompt());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// The rail's plus opens a popover beside it. The first folder picked names
 /// the project; more can be added, and it lands on the rail with them all.
 #[gpui::test]
@@ -2354,6 +2684,43 @@ fn adding_an_existing_projects_folder_leaves_it_be(cx: &mut TestAppContext) {
     assert_eq!(d.read(|s| (s.projects.len(), s.project)), (count + 1, both), "it opens rather than adding again");
     open(&mut d, vec![third.clone(), other.clone(), project.clone()]);
     assert_eq!(d.read(|s| s.projects.len()), count + 2, "another main folder is another project");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// `chat <folder>` from a terminal: a folder becomes a project and is selected,
+/// the same folder (spelled another way) selects it again instead of adding a
+/// second one, and something that isn't a folder is ignored.
+#[gpui::test]
+fn opening_a_folder_from_the_terminal_adds_or_selects_its_project(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let before = d.read(|s| s.projects.len());
+    let fresh = project.parent().unwrap().join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let ws = d.ws.clone();
+    let open = |d: &mut Driver, path: PathBuf| {
+        d.cx.update(|_, cx| ws.update(cx, |s, cx| s.open_folder(path, cx)));
+        d.settle();
+    };
+    open(&mut d, fresh.clone());
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "a new folder becomes a project");
+    let added = d.read(|s| s.project);
+    assert_eq!(added, before, "and it is the one shown");
+    assert_eq!(d.read(|s| s.projects[added].name.clone()), "fresh", "named after its folder");
+    // Another way of writing the same folder, as `chat .` and `chat ../fresh` would.
+    open(&mut d, fresh.join("."));
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "the same folder is not added twice");
+    d.act(|s, _| s.project = 0);
+    open(&mut d, fresh.clone());
+    assert_eq!(d.read(|s| s.project), added, "it is selected again");
+    // Not a folder: a file, and a path that is not there.
+    let file = fresh.join("note.txt");
+    std::fs::write(&file, "hi").unwrap();
+    open(&mut d, file);
+    open(&mut d, fresh.join("missing"));
+    assert_eq!(d.read(|s| s.projects.len()), before + 1, "files and missing paths add nothing");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
@@ -2616,5 +2983,72 @@ fn slash_menu_enter_picks_instead_of_sending(cx: &mut TestAppContext) {
     });
     assert_eq!(value, "/review ", "Enter fills the command in");
     assert!(!sent, "and sends nothing");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// Hovering "N threads working" lists the busy threads, the one waiting on
+/// the user first; the list stays while the pointer is in it, a click goes to
+/// a thread, and moving away closes it after a moment.
+#[gpui::test]
+fn working_threads_list_on_hover(cx: &mut TestAppContext) {
+    use crate::model::ThreadState;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let mut ids = Vec::new();
+    for (title, state, began) in [("busy", ThreadState::Running, 1_000), ("asking", ThreadState::Waiting, 2_000)] {
+        d.act(|s, cx| {
+            s.next_thread += 1;
+            let mut t = crate::model::Thread::new(s.next_thread, 0);
+            t.title = title.into();
+            t.state = state;
+            t.turn_began = Some(began);
+            ids.push(t.id);
+            s.projects[s.project].threads.push(t);
+            cx.notify();
+        });
+    }
+    d.settle();
+    let trigger = d.cx.debug_bounds("working-threads").expect("the working item is drawn");
+    d.cx.simulate_mouse_move(trigger.center(), None, Modifiers::none());
+    d.settle();
+    assert!(!d.read(|s| s.working.open), "passing over doesn't open it at once");
+    d.cx.executor().advance_clock(super::working::OPEN_DELAY + Duration::from_millis(50));
+    d.settle();
+    assert!(d.read(|s| s.working.open), "resting on it opens the list");
+    let pop = d.cx.debug_bounds("working-popover").expect("the list is drawn");
+    assert!(pop.bottom() <= trigger.top(), "it opens above the status bar");
+    let busy = d.cx.debug_bounds(format!("working-thread-{}", ids[0]).leak()).expect("the running thread is listed");
+    let asking = d.cx.debug_bounds(format!("working-thread-{}", ids[1]).leak()).expect("the waiting thread is listed");
+    assert!(asking.top() < busy.top(), "waiting threads come first");
+
+    // Into the list: it stays.
+    d.cx.simulate_mouse_move(busy.center(), None, Modifiers::none());
+    d.settle();
+    d.cx.executor().advance_clock(super::working::CLOSE_GRACE * 2);
+    d.settle();
+    assert!(d.read(|s| s.working.open), "the list stays with the pointer in it");
+
+    // A click goes to the thread and closes the list.
+    d.cx.simulate_click(busy.center(), Modifiers::none());
+    d.settle();
+    assert_eq!(d.read(|s| s.current_thread().map(|t| t.id)), Some(ids[0]));
+    assert!(!d.read(|s| s.working.open), "picking a thread closes the list");
+
+    // Open again, then move away: it closes after a moment. The item has
+    // moved with the status bar's text for the thread now showing.
+    let trigger = d.cx.debug_bounds("working-threads").unwrap();
+    d.cx.simulate_mouse_move(trigger.center(), None, Modifiers::none());
+    d.settle();
+    d.cx.executor().advance_clock(super::working::OPEN_DELAY + Duration::from_millis(50));
+    d.settle();
+    assert!(d.read(|s| s.working.open));
+    d.cx.simulate_mouse_move(point(px(200.), px(200.)), None, Modifiers::none());
+    d.settle();
+    assert!(d.read(|s| s.working.open), "it waits for the pointer to come back");
+    d.cx.executor().advance_clock(super::working::CLOSE_GRACE + Duration::from_millis(50));
+    d.settle();
+    assert!(!d.read(|s| s.working.open), "and then closes");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }

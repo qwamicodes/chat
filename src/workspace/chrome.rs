@@ -284,6 +284,17 @@ impl Render for DraggedProject {
     }
 }
 
+/// New file… and New folder…, made in `dir`; the name is asked for at `position`.
+fn new_file_entries(weak: &WeakEntity<Workspace>, dir: &Path, position: Point<Pixels>) -> Vec<crate::menu::Entry> {
+    let item = |label: &'static str, icon: Icon, folder: bool| {
+        let (weak, dir) = (weak.clone(), dir.to_path_buf());
+        crate::menu::Entry::Item(crate::menu::Item::new(label).icon(icon).on_click(move |window, cx| {
+            let _ = weak.update(cx, |s, cx| s.start_create(dir.clone(), folder, position, window, cx));
+        }))
+    };
+    vec![item("New file…", IconName::File.into(), false), item("New folder…", Glyph::FolderPlus.into(), true)]
+}
+
 impl Workspace {
     pub(super) fn agent_glyph(&self, agent: usize) -> Icon {
         agent_glyph(self.settings.agents.get(agent))
@@ -325,8 +336,14 @@ impl Workspace {
     pub(super) fn file_menu(&mut self, path: PathBuf, dir: bool, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let editors = self.editors.clone();
         let weak = cx.weak_entity();
+        // New files go into a folder, or beside a file.
+        let into = if dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
+        // A project's own folder is removed from the rail, not thrown away.
+        let trashable = !self.current_project().roots().contains(&path);
         let build: crate::menu::Builder = Rc::new(move |_: &App| {
-            let mut entries = vec![open_with_item(&editors, &path, dir)];
+            let mut entries = new_file_entries(&weak, &into, position);
+            entries.push(crate::menu::Entry::Separator);
+            entries.push(open_with_item(&editors, &path, dir));
             entries.push(reveal_item(&editors, &path));
             if !dir {
                 let (weak, path) = (weak.clone(), path.clone());
@@ -339,8 +356,24 @@ impl Workspace {
             if !dir {
                 entries.extend(link_entries(&weak, &path, None, position));
             }
+            if trashable {
+                let (weak, path) = (weak.clone(), path.clone());
+                entries.push(crate::menu::Entry::Separator);
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Move to Trash").icon(IconName::Delete).detail("⌘⌫").on_click(move |window, cx| {
+                        let _ = weak.update(cx, |s, cx| s.confirm_trash(path.clone(), window, cx));
+                    }),
+                ));
+            }
             entries
         });
+        self.open_popover("file-menu", position, Corner::TopLeft, 200., None, build, window, cx);
+    }
+
+    /// A right-click on the Files page off its rows: new files in `dir`.
+    pub(super) fn files_menu(&mut self, dir: PathBuf, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        let build: crate::menu::Builder = Rc::new(move |_: &App| new_file_entries(&weak, &dir, position));
         self.open_popover("file-menu", position, Corner::TopLeft, 200., None, build, window, cx);
     }
 
@@ -430,14 +463,41 @@ impl Workspace {
         self.open_popover("tab-menu", position, Corner::TopLeft, 180., None, build, window, cx);
     }
 
-    /// A right-click on a file's code: links to the lines picked, or the one under the pointer.
+    /// A right-click on a file's code: the usual edits on its text, then links
+    /// to the lines picked, or the one under the pointer.
     pub(super) fn code_menu(&mut self, path: PathBuf, lines: (usize, usize), position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{Copy, Cut, Paste, SelectAll};
         let weak = cx.weak_entity();
-        let build: crate::menu::Builder = Rc::new(move |_: &App| {
-            let mut entries = link_entries(&weak, &path, Some(lines), position);
-            if entries.is_empty() {
-                entries.push(crate::menu::Entry::Item(crate::menu::Item::new("Not in a Git repository").disabled(true)));
-            }
+        let input = self.edits.get(&path).map(|e| e.input.clone());
+        self.menu_editor = input.clone();
+        let build: crate::menu::Builder = Rc::new(move |cx: &App| {
+            let links = link_entries(&weak, &path, Some(lines), position);
+            let Some(input) = &input else {
+                // The links lead with a separator, for the menus they come after other items in.
+                let mut entries: Vec<_> = links.into_iter().skip(1).collect();
+                if entries.is_empty() {
+                    entries.push(crate::menu::Entry::Item(crate::menu::Item::new("Not in a Git repository").disabled(true)));
+                }
+                return entries;
+            };
+            let selected = !input.read(cx).selected_bytes().is_empty();
+            let pasteable = cx.read_from_clipboard().is_some_and(|c| c.text().is_some_and(|t| !t.is_empty()));
+            let item = |label: &'static str, keys: &'static str, disabled: bool, action: fn() -> Box<dyn gpui::Action>| {
+                let input = input.clone();
+                crate::menu::Entry::Item(crate::menu::Item::new(label).detail(keys).disabled(disabled).on_click(move |window, cx| {
+                    // The editor's own edit, which goes to whatever has focus.
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    window.dispatch_action(action(), cx);
+                }))
+            };
+            let mut entries = vec![
+                item("Cut", "⌘X", !selected, || Box::new(Cut)),
+                item("Copy", "⌘C", !selected, || Box::new(Copy)),
+                item("Paste", "⌘V", !pasteable, || Box::new(Paste)),
+                crate::menu::Entry::Separator,
+                item("Select All", "⌘A", false, || Box::new(SelectAll)),
+            ];
+            entries.extend(links);
             entries
         });
         self.open_popover("code-menu", position, Corner::TopLeft, 200., None, build, window, cx);
@@ -811,7 +871,7 @@ impl Workspace {
                         div()
                             .id("rail-list")
                             .size_full()
-                            .overflow_y_scroll()
+                            .overflow_y_scroll().map(own_axis)
                             // Dropped anywhere on the rail, even between two projects:
                             // it lands in the gap the dash showed.
                             .on_drop(cx.listener(|s, d: &DraggedProject, _, cx| {
@@ -1108,7 +1168,7 @@ impl Workspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(div().id("thread-list").size_full().overflow_y_scroll().track_scroll(&self.thread_scroll).child(list))
+                    .child(div().id("thread-list").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.thread_scroll).child(list))
                     .vertical_scrollbar(&self.thread_scroll),
             )
             // Ideas and fixes noted to prompt later, under the threads.
@@ -1436,10 +1496,21 @@ impl Workspace {
             .child(div().flex_1())
             .when(working > 0, |s| {
                 s.child(
-                    row()
-                        .gap(px(6.))
-                        .child(spinner(colors))
-                        .child(format!("{working} thread{} working", if working == 1 { "" } else { "s" })),
+                    self.anchor(
+                        working::ANCHOR,
+                        row()
+                            .id("working-threads")
+                            .debug_selector(|| "working-threads".into())
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .mx(px(-6.))
+                            .rounded(px(5.))
+                            .hover(|s| s.bg(rgb(colors.hover)))
+                            .when(self.working.open, |s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                            .child(spinner(colors))
+                            .child(format!("{working} thread{} working", if working == 1 { "" } else { "s" }))
+                            .on_hover(cx.listener(|s, hovered: &bool, _, cx| s.working_trigger_hovered(*hovered, cx))),
+                    ),
                 )
                 .child(divider(colors))
             })

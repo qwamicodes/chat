@@ -178,6 +178,7 @@ impl Workspace {
                     .collect()
             })
             .track_scroll(scroll.clone())
+            .map(own_axis)
             .size_full()
             .py_2()
             .mono_font()

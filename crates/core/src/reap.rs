@@ -1,0 +1,214 @@
+//! Taking the app's processes down with it. Agents, the commands and servers
+//! they start, language servers and terminal shells all hang off this process,
+//! but none of them is told when it exits: most lead their own process group,
+//! and anything an agent detached has been handed to launchd. So on the way out
+//! the app stops everything it can trace back to itself.
+use std::{
+    collections::{HashMap, HashSet},
+    process::{Command, Stdio},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// How long a process gets to stop when asked, before it's killed.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// Processes that are meant to outlive the app.
+static SPARED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Leave `pid`, and whatever it starts, running when the app quits.
+pub fn spare(pid: u32) {
+    SPARED.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+}
+
+/// Stop everything this app started. Blocks until they're gone, for at most
+/// [`GRACE`] and a moment.
+pub fn all() {
+    let spared = SPARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep(std::process::id(), &spared);
+}
+
+/// Stop the same on a signal that would end the app, which otherwise dies
+/// without a word to them, then let the signal do what it does.
+pub fn on_signals() {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]) else { return };
+    let _ = std::thread::Builder::new().name("reap".into()).spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            all();
+            let _ = signal_hook::low_level::emulate_default_handler(signal);
+        }
+    });
+}
+
+/// Stop what `root` started, though not `root` itself: asked first, killed if
+/// still there after [`GRACE`].
+fn sweep(root: u32, spared: &[u32]) {
+    let Ok(out) = Command::new("ps").args(["-A", "-E", "-ww", "-o", "pid=,ppid=,command="]).stdin(Stdio::null()).stderr(Stdio::null()).output() else { return };
+    let mut pids = started_by(&String::from_utf8_lossy(&out.stdout), root, spared);
+    pids.retain(|p| *p != std::process::id());
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        signal(*pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline {
+        pids.retain(|p| running(*p));
+        if pids.is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for pid in &pids {
+        signal(*pid, libc::SIGKILL);
+    }
+}
+
+fn signal(pid: u32, signal: libc::c_int) {
+    // SAFETY: kill only takes numbers. Each pid was just read from the process
+    // table, and is above 1, so this can't address a group or everything.
+    unsafe {
+        libc::kill(pid as libc::pid_t, signal);
+    }
+}
+
+fn running(pid: u32) -> bool {
+    let mut status = 0;
+    // SAFETY: both calls only take numbers and a pointer to a local.
+    unsafe {
+        // A child of ours that has exited stays in the table until it's
+        // collected, and would look alive to kill. Collect it.
+        match libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) {
+            0 => true,
+            reaped if reaped > 0 => false,
+            _ => libc::kill(pid as libc::pid_t, 0) == 0,
+        }
+    }
+}
+
+/// From `ps -E -ww -o pid=,ppid=,command=` output, where each line ends with
+/// the process's environment: everything descended from `root`, and whatever
+/// carries one of its thread tags (see [`crate::agent::THREAD_ENV`]) along
+/// with its descendants, which is how what an agent detached is still found.
+/// macOS keeps the environment of its own binaries (`/bin/sh`, `sleep`) to
+/// itself, so a detached one of those is only found through what it runs.
+/// `spared` and theirs are left out.
+fn started_by(table: &str, root: u32, spared: &[u32]) -> Vec<u32> {
+    let tag = format!("{}={root}-", crate::agent::THREAD_ENV);
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut queue = Vec::new();
+    for line in table.lines() {
+        let mut words = line.split_whitespace();
+        let (Some(pid), Some(parent)) = (words.next().and_then(|w| w.parse::<u32>().ok()), words.next().and_then(|w| w.parse::<u32>().ok())) else { continue };
+        if pid <= 1 || pid == root {
+            continue;
+        }
+        children.entry(parent).or_default().push(pid);
+        // Its own tag is the last one: the environment follows the arguments.
+        let tagged = words.filter(|w| w.starts_with(crate::agent::THREAD_ENV) && w[crate::agent::THREAD_ENV.len()..].starts_with('=')).last().is_some_and(|w| w.starts_with(&tag));
+        if tagged {
+            queue.push(pid);
+        }
+    }
+    let mut order = children.get(&root).cloned().unwrap_or_default();
+    order.append(&mut queue);
+    let mut seen: HashSet<u32> = spared.iter().copied().collect();
+    let mut found = Vec::new();
+    let mut next = 0;
+    while next < order.len() {
+        let pid = order[next];
+        next += 1;
+        if !seen.insert(pid) {
+            continue;
+        }
+        found.push(pid);
+        order.extend(children.get(&pid).into_iter().flatten().copied());
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_descendants_and_detached_by_tag() {
+        let table = "\
+    1     0 /sbin/launchd
+  100     1 /Applications/Chat.app/Contents/MacOS/chat HOME=/u
+  200   100 npm exec claude-agent-acp CHAT_THREAD=100-7 HOME=/u
+  210   200 claude CHAT_THREAD=100-7
+  220   210 /bin/zsh -c pnpm dev CHAT_THREAD=100-7
+  300     1 node vite --port 5173 PATH=/bin CHAT_THREAD=100-7 HOME=/u
+  310   300 esbuild --service CHAT_THREAD=100-7
+  400   100 /bin/zsh -l TERM=xterm-256color
+  410   400 node server.js
+  500   100 sh -c while kill -0 100; do sleep 0.2; done; open Chat.app
+  510   500 sleep 0.2
+  600     1 node other.js CHAT_THREAD=1100-7
+  610     1 node theirs.js CHAT_THREAD=99-1
+  700     1 /Applications/Safari.app/Contents/MacOS/Safari
+";
+        let mut found = started_by(table, 100, &[500]);
+        found.sort();
+        assert_eq!(found, [200, 210, 220, 300, 310, 400, 410]);
+    }
+
+    /// A process started inside a thread of another Chat carries that one's
+    /// tag in what it was given, and its own after: only its own counts.
+    #[test]
+    fn reads_the_last_tag() {
+        let table = "  300     1 node x CHAT_THREAD=100-7 CHAT_THREAD=200-1\n  301     1 node y CHAT_THREAD=200-1 CHAT_THREAD=100-7\n";
+        assert_eq!(started_by(table, 100, &[]), [301]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_a_tree_and_what_it_detached() {
+        use std::os::unix::process::CommandExt;
+        // A stand-in for the app: a shell with a child that ignores being
+        // asked, one below that, and one handed to launchd that only its tag
+        // gives away.
+        let marker = format!("reap-test-{}", std::process::id());
+        let script = format!(
+            "(trap '' TERM; sleep 301 & wait) & \
+             ({tag}=$$-1 nohup python3 -c 'import time; time.sleep(302) # {marker}' >/dev/null 2>&1 &) ; \
+             sh -c 'sleep 303; : {marker}-spared' & echo $! ; \
+             sleep 304 & wait",
+            tag = crate::agent::THREAD_ENV
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &script]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        cmd.process_group(0);
+        let mut root = cmd.spawn().unwrap();
+        let spared: u32 = {
+            use std::io::BufRead;
+            let mut line = String::new();
+            std::io::BufReader::new(root.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            line.trim().parse().unwrap()
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        let sleeping = || {
+            let out = Command::new("ps").args(["-A", "-ww", "-o", "pid=,ppid=,command="]).output().unwrap();
+            let table = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut under = started_by(&table, root.id(), &[]);
+            under.extend(table.lines().filter(|l| l.contains(&marker) && !l.contains("spared")).filter_map(|l| l.split_whitespace().next()?.parse::<u32>().ok()));
+            under
+        };
+        // Without Python the detached one never starts, and the rest still counts.
+        let detached = usize::from(Command::new("python3").arg("--version").output().is_ok());
+        assert_eq!(sleeping().len(), 5 + detached, "{:?}", sleeping());
+        let started = Instant::now();
+        sweep(root.id(), &[spared]);
+        assert!(started.elapsed() < GRACE + Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(200));
+        let left = sleeping();
+        // Only the spared one and its sleep remain.
+        assert!(left.contains(&spared) && left.len() == 2, "{left:?}");
+        assert!(running(root.id()), "the root itself is left alone");
+        let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", root.id())]).status();
+        let _ = root.wait();
+    }
+}

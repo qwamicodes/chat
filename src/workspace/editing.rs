@@ -163,6 +163,18 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The file open as `old` is now at `new`: its editor follows, unsaved
+    /// edits and all.
+    pub(super) fn retarget_edit(&mut self, old: &Path, new: &Path, cx: &mut Context<Self>) {
+        let Some(mut edit) = self.edits.remove(old) else { return };
+        let watched = new.to_path_buf();
+        edit._changes = cx.subscribe(&edit.input, move |s, _, event: &InputEvent, cx| s.edit_event(&watched, event, cx));
+        // What was pending knew the old path.
+        edit.save_soon = None;
+        edit.sync_soon = None;
+        self.edits.insert(new.to_path_buf(), edit);
+    }
+
     fn edit_event(&mut self, path: &Path, event: &InputEvent, cx: &mut Context<Self>) {
         let mode = self.settings.save_mode;
         let delay = self.save_delay();
@@ -368,6 +380,7 @@ impl Workspace {
             .child(
                 div()
                     .id("file-editor")
+                    .debug_selector(|| "file-editor".into())
                     .flex_1()
                     .min_h_0()
                     .editor_font()

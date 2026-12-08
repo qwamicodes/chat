@@ -1158,7 +1158,7 @@ self.diff_rows(source)?.lines.get(row).map(|l| l.text.clone().into())
                         .occlude()
                         .max_w(px(440.))
                         .max_h(px(360.))
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().map(super::ui::own_axis)
                         .on_hover(cx.listener(|s, hovered: &bool, _, cx| s.card_hovered(*hovered, cx)))
                         .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, window, cx| {
                             if s.servers.card_selection.borrow_mut().press(e.position, e.click_count, e.modifiers.shift) {

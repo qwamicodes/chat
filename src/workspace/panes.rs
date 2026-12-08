@@ -642,8 +642,9 @@ pub(super) struct Sideways {
     viewport: Pixels,
     /// Up-and-down scroll of a view that has no handle of its own, for its scrollbar.
     scroll: ScrollHandle,
-    /// The axis the current trackpad swipe is held to.
+    /// The axis the current swipe is held to, and when it last moved.
     axis: Option<Axis>,
+    moved: Option<std::time::Instant>,
     /// Where a drag on the sideways scrollbar began, and the offset then.
     drag: Option<(Pixels, Pixels)>,
     hover: bool,
@@ -663,6 +664,22 @@ impl Sideways {
         let width = (track.size.width * (self.viewport / self.content)).max(px(24.)).min(track.size.width);
         let left = track.left() + (track.size.width - width) * (self.offset / max);
         Some(Bounds::new(point(left, track.top() + px(2.)), size(width, track.size.height - px(4.))))
+    }
+}
+
+/// A swipe that goes quiet this long is over. Wheels that scroll by pixels send
+/// no start or end, so the pause is all that tells one turn from the next.
+const SWIPE_PAUSE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// The axis a scroll by pixels moves a code view along. It keeps to the one it
+/// is `held` to, so a swipe doesn't drift diagonally, until it plainly turns
+/// the other way.
+fn swipe_axis(held: Option<Axis>, d: Point<Pixels>) -> Axis {
+    let (x, y) = (d.x.abs(), d.y.abs());
+    match held {
+        Some(Axis::Vertical) => if x > y * 3. { Axis::Horizontal } else { Axis::Vertical },
+        Some(Axis::Horizontal) => if y > x * 3. { Axis::Vertical } else { Axis::Horizontal },
+        None => if x > y { Axis::Horizontal } else { Axis::Vertical },
     }
 }
 
@@ -839,8 +856,7 @@ impl Workspace {
                         window.paint_quad(fill(bar, if lit { thumb_hover } else { thumb }).corner_radii(px(3.)));
                     }
 
-                    // Trackpad swipes are taken whole: the axis the gesture starts
-                    // along is the only one it moves, so code doesn't drift
+                    // A swipe moves one axis at a time, so code doesn't drift
                     // diagonally. Sideways ones are kept from the list beneath.
                     let (s1, k1, h1) = (store.clone(), key.clone(), hitbox.clone());
                     window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
@@ -857,11 +873,13 @@ impl Workspace {
                                 e.modifiers.shift || d.x.abs() > d.y.abs()
                             }
                             ScrollDelta::Pixels(_) => {
-                                if matches!(e.touch_phase, TouchPhase::Started) {
+                                let now = std::time::Instant::now();
+                                if matches!(e.touch_phase, TouchPhase::Started) || side.moved.is_none_or(|at| now.duration_since(at) > SWIPE_PAUSE) {
                                     side.axis = None;
                                 }
-                                if side.axis.is_none() && (d.x != px(0.) || d.y != px(0.)) {
-                                    side.axis = Some(if d.x.abs() > d.y.abs() { Axis::Horizontal } else { Axis::Vertical });
+                                if d.x != px(0.) || d.y != px(0.) {
+                                    side.axis = Some(swipe_axis(side.axis, d));
+                                    side.moved = Some(now);
                                 }
                                 side.axis == Some(Axis::Horizontal)
                             }
@@ -870,7 +888,8 @@ impl Workspace {
                             return;
                         }
                         cx.stop_propagation();
-                        let dx = if d.x == px(0.) { d.y } else { d.x };
+                        // Only a shifted wheel click stands in for a sideways one.
+                        let dx = if matches!(e.delta, ScrollDelta::Lines(_)) && d.x == px(0.) { d.y } else { d.x };
                         let next = (side.offset - dx).clamp(px(0.), side.max());
                         if next != side.offset {
                             side.offset = next;
@@ -970,7 +989,7 @@ impl Workspace {
         let visible = (top, top + f32::from(window.viewport_size().height));
         let (rows, longest, gutter) =
             diff_body(colors, &shown, visible, self.sideways_offset(&key), select, decor, &self.code_text_for(&source), cursor, window);
-        let list = div().id(key.clone()).size_full().overflow_y_scroll().track_scroll(&scroll).child(rows);
+        let list = div().id(key.clone()).size_full().overflow_y_scroll().map(own_axis).track_scroll(&scroll).child(rows);
         self.code_text.borrow_mut().forget_layout();
         self.scroll_sideways(key, longest, gutter, editor_glyph_width(window), list, cx)
             .vertical_scrollbar(&scroll)
@@ -1321,7 +1340,21 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffRows, GAP, LineKind, OVERSCAN, diff_lines, diff_span, diff_text};
+    use super::{DiffRows, GAP, LineKind, OVERSCAN, diff_lines, diff_span, diff_text, swipe_axis};
+    use gpui::{Axis, point, px};
+
+    #[test]
+    fn a_swipe_keeps_its_axis_until_it_turns() {
+        let d = |x: f32, y: f32| point(px(x), px(y));
+        assert_eq!(swipe_axis(None, d(1., 4.)), Axis::Vertical);
+        assert_eq!(swipe_axis(None, d(4., 1.)), Axis::Horizontal);
+        // Drift across the held axis doesn't turn it.
+        assert_eq!(swipe_axis(Some(Axis::Vertical), d(5., 3.)), Axis::Vertical);
+        assert_eq!(swipe_axis(Some(Axis::Horizontal), d(3., 5.)), Axis::Horizontal);
+        // The other wheel, or a plain change of direction, does.
+        assert_eq!(swipe_axis(Some(Axis::Vertical), d(6., 0.)), Axis::Horizontal);
+        assert_eq!(swipe_axis(Some(Axis::Horizontal), d(0., -6.)), Axis::Vertical);
+    }
 
     #[test]
     fn diff_snippets_mark_lines_and_span_the_new_side() {

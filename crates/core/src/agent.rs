@@ -30,7 +30,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -644,8 +644,11 @@ are drawn. Do this only when seeing the image helps the user, not for every imag
 The app has a browser tab beside the chat that the user sees too. Use the chat server's browser tools \
 (browser_open, browser_reload, browser_screenshot, browser_console, browser_eval) to look at web work you're doing: \
 open the dev server or the HTML file, reload after changes, and check screenshots and console errors before saying \
-a change looks right. The user may also send annotations: comments pinned to elements of a page, with the element's \
-selector, markup, styles and a picture of it.
+a change looks right. Don't rely on this browser alone: it is the first place to look, not the only one. When it \
+can't do what the work needs (a page it won't load, an interaction or browser feature it lacks, a result you can't \
+trust), use anything outside the chat app instead, such as another browser, a headless browser like Playwright, \
+or command-line tools, and say what you used. The user may also send annotations: comments pinned to elements of a \
+page, with the element's selector, markup, styles and a picture of it.
 
 When the user asks for screens, mockups, a prototype or a design to look at (for example \"design the screens for a \
 recipe app\"), make them on a prototyping canvas rather than as loose files: call canvas_create (or canvas_open to \
@@ -680,14 +683,11 @@ async fn run(
     mut commands: UnboundedReceiver<Command>,
     events: UnboundedSender<Event>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let path = shell_path();
     // Found here rather than at spawn, so a missing command is named along with
     // where it was looked for instead of surfacing as a bare "os error 2".
-    let Some(command) = crate::lsp::which(&spec.command, path.as_deref()) else {
-        let searched = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
-        let message = format!("`{}` wasn't found on PATH ({searched})", spec.command);
-        return Err(agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message));
-    };
+    let (command, path) = find_command(&spec.command)
+        .await
+        .map_err(|message| agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, message))?;
     let mut config = AcpAgentConfig::new(command).args(spec.args.iter().cloned());
     if let Some(path) = path {
         config = config.env("PATH", path);
@@ -1335,48 +1335,103 @@ fn translate_session(update: SessionUpdate) -> Option<Event> {
 /// otherwise hold up every git command and agent that needs the PATH.
 const SHELL_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// After the login shell fails to give a PATH, how long [`shell_path`] goes on
+/// answering `None` before asking it again, so callers don't each wait out a
+/// shell that keeps timing out.
+const SHELL_PATH_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long an agent keeps looking for its command before giving up. Right
+/// after the computer starts, the login shell can be too slow to print its
+/// PATH in time, or what it names (an external volume, a version manager)
+/// isn't there yet.
+const COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The user's shell PATH. An app launched from the Dock gets a bare PATH that
-/// has neither `npx` nor anything a version manager installed. Worked out once;
-/// call [`warm_shell_path`] at startup so the UI thread never waits on it.
+/// has neither `npx` nor anything a version manager installed. Kept once the
+/// shell gives it; a failure is tried again after [`SHELL_PATH_RETRY_AFTER`].
+/// Call [`warm_shell_path`] at startup so the UI thread never waits on it.
 pub fn shell_path() -> Option<String> {
-    static PATH: OnceLock<Option<String>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let shell = std::env::var("SHELL").ok()?;
-        // Markers fence the value off from whatever the shell's startup files print.
-        let mut child = std::process::Command::new(shell)
-            .args(["-l", "-i", "-c", "printf '<<%s>>' \"$PATH\""])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        // Read on another thread, so a chatty startup file can't fill the pipe
-        // while this one waits.
-        let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
-            out
-        });
-        let started = std::time::Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if started.elapsed() < SHELL_PATH_TIMEOUT => std::thread::sleep(std::time::Duration::from_millis(20)),
-                _ => {
-                    eprintln!("shell PATH: {} didn't finish in {SHELL_PATH_TIMEOUT:?}; using the app's PATH", std::env::var("SHELL").unwrap_or_default());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
+    resolve_shell_path(false)
+}
+
+/// Last answer from the login shell: the PATH, or when it last failed.
+static SHELL_PATH: Mutex<Option<Result<String, std::time::Instant>>> = Mutex::new(None);
+
+/// [`shell_path`], asking the shell again after a failure straight away when
+/// `force` is set. Callers wait on one another, so only one shell runs at a time.
+fn resolve_shell_path(force: bool) -> Option<String> {
+    let mut cached = SHELL_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    match &*cached {
+        Some(Ok(path)) => return Some(path.clone()),
+        Some(Err(failed)) if !force && failed.elapsed() < SHELL_PATH_RETRY_AFTER => return None,
+        _ => {}
+    }
+    let found = login_shell_path();
+    *cached = Some(found.clone().ok_or_else(std::time::Instant::now));
+    found
+}
+
+/// Ask the user's login shell for its PATH.
+fn login_shell_path() -> Option<String> {
+    let shell = std::env::var("SHELL").ok()?;
+    // Markers fence the value off from whatever the shell's startup files print.
+    let mut child = std::process::Command::new(&shell)
+        .args(["-l", "-i", "-c", "printf '<<%s>>' \"$PATH\""])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    // Read on another thread, so a chatty startup file can't fill the pipe
+    // while this one waits.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        out
+    });
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < SHELL_PATH_TIMEOUT => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                eprintln!("shell PATH: {shell} didn't finish in {SHELL_PATH_TIMEOUT:?}; using the app's PATH for now");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
-        let printed = reader.join().ok()?;
-        let printed = String::from_utf8_lossy(&printed);
-        let path = printed.rsplit_once("<<")?.1.split_once(">>")?.0;
-        (!path.is_empty()).then(|| path.to_string())
-    })
-    .clone()
+    }
+    let printed = reader.join().ok()?;
+    let printed = String::from_utf8_lossy(&printed);
+    let path = printed.rsplit_once("<<")?.1.split_once(">>")?.0;
+    (!path.is_empty()).then(|| path.to_string())
+}
+
+/// Find an agent's command and the PATH to run it with, looking again for up
+/// to [`COMMAND_WAIT`] before saying it's missing. Waits on a thread of its
+/// own so the executor running the agent isn't held up.
+async fn find_command(command: &str) -> Result<(PathBuf, Option<String>), String> {
+    let command = command.to_string();
+    let (tx, rx) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut path = shell_path();
+        let found = loop {
+            if let Some(found) = crate::lsp::which(&command, path.as_deref()) {
+                break Ok((found, path));
+            }
+            if started.elapsed() >= COMMAND_WAIT {
+                let searched = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+                break Err(format!("`{command}` wasn't found on PATH ({searched})"));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            path = resolve_shell_path(true);
+        };
+        let _ = tx.send(found);
+    });
+    rx.await.unwrap_or_else(|_| Err("Couldn't look for the agent's command".to_string()))
 }
 
 /// Work out [`shell_path`] on a background thread.

@@ -236,7 +236,7 @@ impl Workspace {
             Some(f) => div()
                 .id("git-output")
                 .size_full()
-                .overflow_y_scroll()
+                .overflow_y_scroll().map(own_axis)
                 .px_3()
                 .py_2()
                 .mono_font()

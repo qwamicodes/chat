@@ -35,6 +35,8 @@ pub(super) enum PageMessage {
     Result { id: u64, ok: bool, value: String },
     /// A change made on a canvas's board: platform or frames.
     CanvasEdit { change: crate::canvas::Edit },
+    /// The address changed with no page load: a router's push, a hash.
+    Moved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, serde::Deserialize)]
@@ -105,6 +107,8 @@ pub(super) struct Note {
 pub(super) enum BrowserEvent {
     Annotated(Note),
     OpenChat,
+    /// Open the screen-size menu, its top-right corner here.
+    Viewports(Point<Pixels>),
 }
 
 /// What the webview tells the app, from wry's handlers.
@@ -141,8 +145,14 @@ pub(super) struct BrowserView {
     watcher: Option<notify::RecommendedWatcher>,
     watched: std::collections::HashSet<PathBuf>,
     _reloads: Option<Task<()>>,
-    /// How wide the page is laid out.
-    viewport: Viewport,
+    /// The size the page is laid out at.
+    pub viewport: Viewport,
+    /// How far WebKit scales the page down so a preset's screen fits the pane.
+    zoom: f64,
+    /// The room the page has in its pane, as last laid out.
+    room: Rc<std::cell::Cell<(f32, f32)>>,
+    /// Where the screen-size button was last drawn, for its menu to open under.
+    viewport_trigger: Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// The platform of the canvas it shows, if it shows one: its tab's icon.
     pub canvas_platform: Option<crate::canvas::Platform>,
     /// The folders its local pages may read.
@@ -164,41 +174,91 @@ pub(super) struct BrowserView {
     _events: Task<()>,
 }
 
-/// Widths to check a page at, as the toolbar cycles through them.
+/// A screen to check a page on: laid out at its size in CSS pixels, scaled
+/// down to fit the pane when the pane is smaller.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Preset {
+    pub name: &'static str,
+    pub width: f32,
+    pub height: f32,
+    pub device: Device,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Viewport {
-    Fill,
+pub(super) enum Device {
     Desktop,
     Tablet,
     Phone,
 }
 
-impl Viewport {
-    pub(super) fn width(self) -> Option<f32> {
+impl Device {
+    fn heading(self) -> &'static str {
         match self {
-            Viewport::Fill => None,
-            Viewport::Desktop => Some(1280.),
-            Viewport::Tablet => Some(768.),
-            Viewport::Phone => Some(390.),
+            Device::Desktop => "Desktop",
+            Device::Tablet => "Tablet",
+            Device::Phone => "Phone",
         }
     }
-    fn label(self) -> &'static str {
+    fn glyph(self) -> Glyph {
         match self {
-            Viewport::Fill => "Fit",
-            Viewport::Desktop => "1280",
-            Viewport::Tablet => "768",
-            Viewport::Phone => "390",
-        }
-    }
-    fn next(self) -> Self {
-        match self {
-            Viewport::Fill => Viewport::Desktop,
-            Viewport::Desktop => Viewport::Tablet,
-            Viewport::Tablet => Viewport::Phone,
-            Viewport::Phone => Viewport::Fill,
+            Device::Desktop => Glyph::Laptop,
+            Device::Tablet | Device::Phone => Glyph::Smartphone,
         }
     }
 }
+
+const fn preset(name: &'static str, width: f32, height: f32, device: Device) -> Preset {
+    Preset { name, width, height, device }
+}
+
+/// The screens the toolbar offers, upright as they're usually held.
+pub(super) const PRESETS: &[Preset] = &[
+    preset("Full HD", 1920., 1080., Device::Desktop),
+    preset("Laptop", 1440., 900., Device::Desktop),
+    preset("Small laptop", 1280., 800., Device::Desktop),
+    preset("iPad Pro 11″", 834., 1194., Device::Tablet),
+    preset("iPad mini", 744., 1133., Device::Tablet),
+    preset("iPhone 16 Pro Max", 440., 956., Device::Phone),
+    preset("iPhone 16 Pro", 402., 874., Device::Phone),
+    preset("iPhone SE", 375., 667., Device::Phone),
+    preset("Pixel 8", 412., 915., Device::Phone),
+];
+
+/// How a page is laid out: filling the pane, or at a preset's size.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub(super) struct Viewport {
+    /// Into `PRESETS`; none fills the pane.
+    pub preset: Option<usize>,
+    /// Turned on its side: width and height swapped.
+    pub rotated: bool,
+}
+
+impl Viewport {
+    pub(super) fn preset(self) -> Option<&'static Preset> {
+        self.preset.and_then(|i| PRESETS.get(i))
+    }
+    /// The size the page is laid out at, in CSS pixels.
+    pub(super) fn size(self) -> Option<(f32, f32)> {
+        self.preset().map(|p| if self.rotated { (p.height, p.width) } else { (p.width, p.height) })
+    }
+    /// How far the page is scaled to fit `room`: never up.
+    pub(super) fn zoom(self, room: (f32, f32)) -> f64 {
+        match self.size() {
+            Some((w, h)) if room.0 > 1. && room.1 > 1. => (room.0 / w).min(room.1 / h).min(1.) as f64,
+            _ => 1.,
+        }
+    }
+    fn label(self, zoom: f64) -> String {
+        match self.size() {
+            None => "Fit".into(),
+            Some((w, h)) if zoom < 0.995 => format!("{w:.0}×{h:.0} · {:.0}%", zoom * 100.),
+            Some((w, h)) => format!("{w:.0}×{h:.0}"),
+        }
+    }
+}
+
+/// Room left around a preset's screen in the pane.
+const SCREEN_MARGIN: f32 = 12.;
 
 /// A canvas in a project, as a blank tab and the Context panel offer it.
 #[derive(Clone, PartialEq)]
@@ -377,7 +437,10 @@ impl BrowserView {
             watcher: None,
             watched: Default::default(),
             _reloads: None,
-            viewport: Viewport::Fill,
+            viewport: Viewport::default(),
+            zoom: 1.,
+            room: Rc::default(),
+            viewport_trigger: Rc::default(),
             canvas_platform: served::local_path(url)
                 .and_then(|p| p.canonicalize().ok())
                 .and_then(|dir| crate::canvas::load(&dir).ok())
@@ -419,6 +482,14 @@ impl BrowserView {
             Event::Page(PageMessage::Annotation(annotation)) => self.take_annotation(annotation, cx),
             Event::Page(PageMessage::AnnotateOff) => self.annotating = false,
             Event::Page(PageMessage::AnnotateOn) => self.annotating = true,
+            // The view is asked where it is: a page's word for it isn't taken.
+            Event::Page(PageMessage::Moved) => {
+                if let Ok(url) = self.webview.read(cx).raw().url()
+                    && url != self.url
+                {
+                    self.set_url(url, window, cx);
+                }
+            }
             // Saved to canvas.json; the board reads it again when the watcher sees it.
             Event::Page(PageMessage::CanvasEdit { change }) => {
                 if let Some(dir) = self.canvas_dir()
@@ -657,7 +728,7 @@ impl BrowserView {
         let hidden = !self.shown;
         if hidden {
             self.park(cx);
-            let _ = self.webview.read(cx).raw().set_visible(true);
+            self.webview.read(cx).set_native_visible(true);
         }
         let (done, pictured) = futures::channel::oneshot::channel();
         snapshot(self.webview.read(cx).raw(), rect, width, move |tiff| {
@@ -668,7 +739,7 @@ impl BrowserView {
             let _ = this.update(cx, |s, cx| {
                 // Shown meanwhile: leave it be.
                 if hidden && !s.shown {
-                    let _ = s.webview.read(cx).raw().set_visible(false);
+                    s.webview.read(cx).set_native_visible(false);
                 }
             });
             let _ = send.send(tiff);
@@ -687,10 +758,7 @@ impl BrowserView {
             None if size.width > px(1.) && size.height > px(1.) => (size.width.to_f64(), size.height.to_f64()),
             None => (1280., 800.),
         };
-        let _ = self.webview.read(cx).raw().set_bounds(wry::Rect {
-            position: wry::dpi::Position::Logical(wry::dpi::LogicalPosition::new(-(width + 100.), 0.)),
-            size: wry::dpi::Size::Logical(wry::dpi::LogicalSize::new(width, height)),
-        });
+        self.webview.read(cx).place(-(width + 100.), 0., width, height);
     }
 
     pub(super) fn eval(&self, js: &str, cx: &App) {
@@ -814,21 +882,27 @@ impl BrowserView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(BrowserEvent::OpenChat))),
                 )
             })
-            // A canvas has its own zoom; widths are for pages.
-            .when(self.canvas_platform.is_none(), |bar| bar.child(
-                Button::new("browser-viewport")
-                    .ghost()
-                    .small()
-                    .label(self.viewport.label())
-                    .icon(match self.viewport {
-                        Viewport::Phone => Icon::from(Glyph::Smartphone),
-                        _ => Icon::from(Glyph::Columns),
-                    })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.viewport = s.viewport.next();
-                        cx.notify();
-                    })),
-            ))
+            // A canvas has its own zoom; screen sizes are for pages.
+            .when(self.canvas_platform.is_none(), |bar| {
+                let trigger = self.viewport_trigger.clone();
+                bar.child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("browser-viewport")
+                                .ghost()
+                                .small()
+                                .label(self.viewport.label(self.zoom))
+                                .icon(self.viewport.preset().map_or(Glyph::Columns, |p| p.device.glyph()))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    let b = s.viewport_trigger.get();
+                                    cx.emit(BrowserEvent::Viewports(b.bottom_right() + point(px(0.), px(4.))));
+                                })),
+                        )
+                        .child(canvas(move |bounds, _, _| trigger.set(bounds), |_, _, _, _| {}).absolute().inset_0()),
+                )
+            })
             .child(
                 Button::new("browser-annotate")
                     .icon(icon(Glyph::Crosshair).text_color(rgb(if self.annotating { colors.blue } else { colors.muted })))
@@ -859,18 +933,59 @@ impl Render for BrowserView {
         let page: AnyElement = if self.blank() {
             self.start_view(cx)
         } else {
-            match self.viewport.width().filter(|_| self.canvas_platform.is_none()) {
+            // The room the page has, measured as it's laid out: a preset's
+            // screen is scaled to fit it.
+            let room = self.room.clone();
+            let entity = cx.entity().downgrade();
+            let measure = canvas(
+                move |bounds, _, cx| {
+                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    if room.replace(size) != size {
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+            let size = self.viewport.size().filter(|_| self.canvas_platform.is_none());
+            let (w, h) = self.room.get();
+            let zoom = match size {
+                Some(_) => self.viewport.zoom((w - 2. * SCREEN_MARGIN - 2., h - 2. * SCREEN_MARGIN - 2.)),
+                None => 1.,
+            };
+            if (zoom - self.zoom).abs() > 1e-4 {
+                self.zoom = zoom;
+                self.webview.read(cx).set_scale(zoom);
+            }
+            let page = match size {
                 // The panel dividers either side sit on this pane's edges: room for them,
                 // or the page, drawn over the window, covers them.
                 None => div().size_full().px(px(1.)).child(self.webview.clone()).into_any_element(),
-                // Narrower, centred, edged, as a device would show it.
-                Some(width) => row()
-                    .size_full()
-                    .justify_center()
-                    .bg(rgb(colors.chrome))
-                    .child(div().h_full().w(px(width)).max_w_full().border_x_1().border_color(rgb(colors.border)).child(self.webview.clone()))
-                    .into_any_element(),
-            }
+                // Laid out at the screen's size, scaled to fit, centred, edged, as a device would show it.
+                // Placed absolutely: a screen wider than the pane mustn't widen the
+                // pane (it'd then measure as having room, and never be scaled).
+                Some((width, height)) => {
+                    let z = zoom as f32;
+                    let (bw, bh) = ((width * z).floor() + 2., (height * z).floor() + 2.);
+                    div()
+                        .size_full()
+                        .bg(rgb(colors.chrome))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(SCREEN_MARGIN))
+                                .left(px(((w - bw) / 2.).max(SCREEN_MARGIN)))
+                                .w(px(bw))
+                                .h(px(bh))
+                                .border_1()
+                                .border_color(rgb(colors.border))
+                                .child(self.webview.clone()),
+                        )
+                        .into_any_element()
+                }
+            };
+            div().relative().size_full().min_w_0().overflow_hidden().child(measure).child(page).into_any_element()
         };
         // A canvas has a bar of its own, with annotating in it: no browser bar.
         col().size_full().when(self.canvas_platform.is_none(), |c| c.child(self.toolbar(cx))).child(div().flex_1().min_h_0().child(page))
@@ -1098,7 +1213,7 @@ impl Workspace {
             .map(|built| cx.new(|cx| BrowserView::new(built, url, root, roots, allowed, window, cx)))
             .map_err(|e| SharedString::from(e.to_string()));
         if let Ok(view) = &view {
-            cx.subscribe_in(view, window, |s, _, event: &BrowserEvent, window, cx| match event {
+            cx.subscribe_in(view, window, |s, browser, event: &BrowserEvent, window, cx| match event {
                 BrowserEvent::Annotated(note) => {
                     let root = s.current_project().path.clone();
                     s.place_mention(annotation_mention(note, root.as_deref()), window, cx)
@@ -1108,6 +1223,7 @@ impl Workspace {
                     s.composer.update(cx, |c, cx| c.focus(window, cx));
                     cx.notify();
                 }
+                BrowserEvent::Viewports(at) => s.viewport_menu(browser, *at, window, cx),
             })
             .detach();
         }
@@ -1115,10 +1231,57 @@ impl Workspace {
         id
     }
 
+    /// The screens a page can be laid out at, and turning it on its side.
+    fn viewport_menu(&mut self, browser: &Entity<BrowserView>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::menu::{Entry, Item};
+        let weak = browser.downgrade();
+        let build: crate::menu::Builder = Rc::new(move |cx| {
+            let Some(viewport) = weak.upgrade().map(|b| b.read(cx).viewport) else { return Vec::new() };
+            let set = |viewport: Viewport| {
+                let weak = weak.clone();
+                move |_: &mut Window, cx: &mut App| {
+                    let _ = weak.update(cx, |b, cx| {
+                        b.viewport = viewport;
+                        cx.notify();
+                    });
+                }
+            };
+            let mut entries = vec![Entry::Item(
+                Item::new("Fit to pane").icon(Glyph::Columns).checked(viewport.preset.is_none()).on_click(set(Viewport::default())),
+            )];
+            let mut heading = None;
+            for (i, p) in PRESETS.iter().enumerate() {
+                if heading != Some(p.device) {
+                    heading = Some(p.device);
+                    entries.push(Entry::Separator);
+                    entries.push(Entry::Label(p.device.heading().into()));
+                }
+                // A new screen is held as it usually is.
+                let rotated = viewport.preset == Some(i) && viewport.rotated;
+                let (w, h) = if rotated { (p.height, p.width) } else { (p.width, p.height) };
+                entries.push(Entry::Item(
+                    Item::new(p.name)
+                        .icon(p.device.glyph())
+                        .detail(format!("{w:.0}×{h:.0}"))
+                        .checked(viewport.preset == Some(i))
+                        .on_click(set(Viewport { preset: Some(i), rotated: false })),
+                ));
+            }
+            if viewport.preset.is_some() {
+                entries.push(Entry::Separator);
+                entries.push(Entry::Item(
+                    Item::new("Rotate").icon(Glyph::RotateCcw).checked(viewport.rotated).on_click(set(Viewport { rotated: !viewport.rotated, ..viewport })),
+                ));
+            }
+            entries
+        });
+        self.open_popover("browser-viewport", at, Corner::TopRight, 240., None, build, window, cx);
+    }
+
     /// Show the page whose tab is active and hide the rest; all of them while
     /// a menu or card of the app's own is open, as those would be drawn under it.
     pub(super) fn sync_browsers(&self, cx: &mut Context<Self>) {
-        let covered = self.popup.is_some() || self.renaming.is_some() || self.dashboard.is_some();
+        let covered = self.popup.is_some() || self.renaming.is_some() || self.creating.is_some() || self.dashboard.is_some();
         let active = match self.tabs.get(self.active).map(|t| &t.kind) {
             Some(TabKind::Browser(id)) if !covered => Some(*id),
             _ => None,
@@ -1208,7 +1371,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Annotation, Note, Rect, Size, Viewport, annotation_mention, crop, normalize, short_selector};
+    use super::{Annotation, Note, PRESETS, Rect, Size, Viewport, annotation_mention, crop, normalize, short_selector};
     use super::served::local_url;
     use std::path::Path;
 
@@ -1319,13 +1482,19 @@ mod tests {
     }
 
     #[test]
-    fn cycles_through_viewports() {
-        let mut v = Viewport::Fill;
-        let mut widths = Vec::new();
-        for _ in 0..4 {
-            v = v.next();
-            widths.push(v.width());
-        }
-        assert_eq!(widths, [Some(1280.), Some(768.), Some(390.), None]);
+    fn lays_presets_out_at_their_size_scaled_to_fit() {
+        let phone = PRESETS.iter().position(|p| p.name == "iPhone 16 Pro").unwrap();
+        let mut v = Viewport { preset: Some(phone), rotated: false };
+        assert_eq!(v.size(), Some((402., 874.)));
+        // Room enough: never scaled up.
+        assert_eq!(v.zoom((1000., 1000.)), 1.);
+        // Too short: scaled by height.
+        assert!((v.zoom((1000., 437.)) - 0.5).abs() < 1e-6);
+        assert_eq!(v.label(0.5), "402×874 · 50%");
+        v.rotated = true;
+        assert_eq!(v.size(), Some((874., 402.)));
+        assert_eq!(v.label(1.), "874×402");
+        let fit = Viewport::default();
+        assert_eq!((fit.size(), fit.zoom((10., 10.)), fit.label(1.)), (None, 1., "Fit".to_string()));
     }
 }

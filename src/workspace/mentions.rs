@@ -457,7 +457,7 @@ impl Workspace {
         };
         let matches = self.mention_matches(&query);
         let active = self.mention_selected.min(matches.len().saturating_sub(1));
-        let mut rows = col().id("mention-rows").max_h(px(260.)).overflow_y_scroll().track_scroll(&self.mention_scroll);
+        let mut rows = col().id("mention-rows").max_h(px(260.)).overflow_y_scroll().map(own_axis).track_scroll(&self.mention_scroll);
         if matches.is_empty() {
             rows = rows.child(
                 row().h(px(28.)).px_2().gap_2().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).map(|s| {

@@ -436,7 +436,14 @@ async fn run_call(browser: &Entity<BrowserView>, call: BrowserCall, cx: &mut Asy
             };
             // The whole view is scaled down to save the agent's context; an element is kept sharp.
             let width = match rect {
-                None => cx.read_entity(browser, |b, cx| b.webview.read(cx).bounds().size.width.to_f64()).ok().map(|w| w.min(SCREENSHOT_WIDTH)),
+                // The page's own width: a preset's screen may be drawn scaled down.
+                None => cx
+                    .read_entity(browser, |b, cx| {
+                        let view = b.webview.read(cx);
+                        view.bounds().size.width.to_f64() / view.scale()
+                    })
+                    .ok()
+                    .map(|w| w.min(SCREENSHOT_WIDTH)),
                 Some(_) => None,
             };
             let Ok(taken) = cx.update_entity(browser, |b, cx| b.picture(rect, width, cx)) else { return BrowserReply::error("The page has closed.") };

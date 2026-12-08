@@ -3,14 +3,14 @@ use rust_i18n::t;
 use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable, Half,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Render, Styled,
-    Subscription, Window, actions, canvas, div, prelude::FluentBuilder as _,
+    App, AppContext as _, Context, Empty, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled,
+    Subscription, Window, actions, div, prelude::FluentBuilder as _, px,
 };
 use ropey::Rope;
 
 use crate::{
-    ActiveTheme, Disableable, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     actions::SelectUp,
     button::{Button, ButtonVariants},
     h_flex,
@@ -18,7 +18,6 @@ use crate::{
         Enter, Escape, IndentInline, Input, InputEvent, InputState, RopeExt as _, Search,
         movement::MoveDirection,
     },
-    label::Label,
     v_flex,
 };
 
@@ -111,6 +110,7 @@ impl SearchMatcher {
         self.matched_ranges.get(self.current_match_ix + 1).cloned()
     }
 
+    #[cfg(test)]
     fn label(&self) -> String {
         if self.len() == 0 {
             return "0/0".to_string();
@@ -171,7 +171,6 @@ pub(super) struct SearchPanel {
     case_insensitive: bool,
     replace_mode: bool,
     matcher: SearchMatcher,
-    input_width: Pixels,
 
     open: bool,
     _subscriptions: Vec<Subscription>,
@@ -245,7 +244,6 @@ impl SearchPanel {
                 replace_mode: false,
                 matcher: SearchMatcher::new(),
                 open: true,
-                input_width: Pixels::ZERO,
                 _subscriptions,
             }
         })
@@ -402,15 +400,26 @@ impl Focusable for SearchPanel {
 }
 
 impl Render for SearchPanel {
+    // (chat) A small bar floating over the editor's top corner, as the
+    // thread's find bar does, in place of a strip across its top.
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
             return Empty.into_any_element();
         }
 
         let has_matches = self.matcher.len() > 0;
+        let count = if self.search_input.read(cx).value().is_empty() {
+            String::new()
+        } else if has_matches {
+            format!("{} of {}", self.matcher.current_match_ix + 1, self.matcher.len())
+        } else {
+            "No matches".to_string()
+        };
+        let row = || h_flex().w_full().h(px(32.)).pl(px(6.)).pr_1().gap(px(2.));
 
         v_flex()
             .id("search-panel")
+            .debug_selector(|| "search-panel".into())
             .occlude()
             .track_focus(&self.focus_handle(cx))
             .key_context(CONTEXT)
@@ -419,64 +428,56 @@ impl Render for SearchPanel {
             .on_action(cx.listener(Self::on_action_escape))
             .on_action(cx.listener(Self::on_action_tab))
             .font_family(cx.theme().font_family.clone())
-            .items_center()
-            .py_2()
-            .px_3()
-            .w_full()
-            .gap_1()
+            .absolute()
+            .top_2()
+            .right(px(18.))
+            .w(px(380.))
+            .max_w_full()
             .bg(cx.theme().popover)
-            .border_b_1()
-            .rounded(cx.theme().radius.half())
+            .border_1()
             .border_color(cx.theme().border)
+            .rounded(px(8.))
+            .shadow_md()
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
+                row()
                     .child(
-                        div()
+                        Input::new(&self.search_input)
                             .flex_1()
-                            .gap_1()
-                            .child(
-                                Input::new(&self.search_input)
-                                    .focus_bordered(false)
-                                    .suffix(
-                                        Button::new("case-insensitive")
-                                            .selected(!self.case_insensitive)
-                                            .xsmall()
-                                            .compact()
-                                            .ghost()
-                                            .icon(IconName::CaseSensitive)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.case_insensitive = !this.case_insensitive;
-                                                this.update_search_query(cx);
-                                                cx.notify();
-                                            })),
-                                    )
+                            .small()
+                            .appearance(false)
+                            .prefix(
+                                Icon::new(IconName::Search)
                                     .small()
-                                    .w_full()
-                                    .shadow_none(),
-                            )
-                            .child(
-                                canvas(
-                                    {
-                                        let view = cx.entity();
-                                        move |bounds, _, cx| {
-                                            view.update(cx, |r, _| {
-                                                r.input_width = bounds.size.width
-                                            })
-                                        }
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .size_full(),
+                                    .text_color(cx.theme().muted_foreground),
                             ),
                     )
                     .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(count),
+                    )
+                    .child(
+                        Button::new("case-insensitive")
+                            .selected(!self.case_insensitive)
+                            .small()
+                            .ghost()
+                            .icon(IconName::CaseSensitive)
+                            .tooltip("Match case")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.case_insensitive = !this.case_insensitive;
+                                this.update_search_query(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("replace-mode")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Replace)
+                            .tooltip("Replace")
                             .selected(self.replace_mode)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.replace_mode = !this.replace_mode;
@@ -490,9 +491,10 @@ impl Render for SearchPanel {
                     )
                     .child(
                         Button::new("prev")
-                            .xsmall()
+                            .small()
                             .ghost()
-                            .icon(IconName::ChevronLeft)
+                            .icon(IconName::ChevronUp)
+                            .tooltip("Previous match · ⇧ ↵")
                             .disabled(!has_matches)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.prev(window, cx);
@@ -500,28 +502,21 @@ impl Render for SearchPanel {
                     )
                     .child(
                         Button::new("next")
-                            .xsmall()
+                            .small()
                             .ghost()
-                            .icon(IconName::ChevronRight)
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Next match · ↵")
                             .disabled(!has_matches)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.next(window, cx);
                             })),
                     )
                     .child(
-                        Label::new(self.matcher.label())
-                            .when(!has_matches, |this| {
-                                this.text_color(cx.theme().muted_foreground)
-                            })
-                            .text_left()
-                            .min_w_16(),
-                    )
-                    .child(div().w_7())
-                    .child(
                         Button::new("close")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .icon(IconName::Close)
+                            .tooltip("Close · esc")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_action_escape(&Escape, window, cx);
                             })),
@@ -529,19 +524,24 @@ impl Render for SearchPanel {
             )
             .when(self.replace_mode, |this| {
                 this.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
+                    row()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
                         .child(
                             Input::new(&self.replace_input)
-                                .focus_bordered(false)
+                                .flex_1()
                                 .small()
-                                .w(self.input_width)
-                                .shadow_none(),
+                                .appearance(false)
+                                .prefix(
+                                    Icon::new(IconName::Replace)
+                                        .small()
+                                        .text_color(cx.theme().muted_foreground),
+                                ),
                         )
                         .child(
                             Button::new("replace-one")
-                                .small()
+                                .xsmall()
+                                .ghost()
                                 .label(t!("Input.Replace"))
                                 .disabled(!has_matches)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -550,7 +550,8 @@ impl Render for SearchPanel {
                         )
                         .child(
                             Button::new("replace-all")
-                                .small()
+                                .xsmall()
+                                .ghost()
                                 .label(t!("Input.Replace All"))
                                 .disabled(!has_matches)
                                 .on_click(cx.listener(|this, _, window, cx| {

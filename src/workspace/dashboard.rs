@@ -146,7 +146,7 @@ impl Workspace {
             .id("dashboard")
             .debug_selector(|| "dashboard".into())
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scroll().map(own_axis)
             .track_scroll(&d.scroll)
             .bg(rgb(colors.background))
             .child(row().w_full().justify_center().child(page))

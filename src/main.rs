@@ -1,7 +1,7 @@
 // The non-UI half lives in crates/core; re-exported here so `crate::agent`
 // and friends keep resolving across the app.
 use chat_core::{
-    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, remote,
+    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, reap, remote,
     settings, stats, store, worktree_tool,
 };
 use chat_widgets::{menu, theme};
@@ -55,10 +55,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl--", GoBack, None),
         KeyBinding::new("ctrl-shift--", GoForward, None),
         KeyBinding::new("cmd-q", Quit, None),
-        // Find in the thread: over the composer too, where the input would take ⌘ F.
-        KeyBinding::new("cmd-f", FindInThread, None),
-        KeyBinding::new("cmd-f", FindInThread, Some("Composer > Input")),
-        KeyBinding::new("cmd-f", FindInThread, Some("ThreadFind > Input")),
+        // Find in the thread, or in the file showing: over the composer too,
+        // where the input would take ⌘ F.
+        KeyBinding::new("cmd-f", Find, None),
+        KeyBinding::new("cmd-f", Find, Some("Composer > Input")),
+        KeyBinding::new("cmd-f", Find, Some("ThreadFind > Input")),
         KeyBinding::new("enter", FindNext, Some("ThreadFind > Input")),
         KeyBinding::new("shift-enter", FindPrevious, Some("ThreadFind > Input")),
         KeyBinding::new("cmd-g", FindNext, None),
@@ -102,7 +103,15 @@ fn main() {
         // context, and the later one wins, so the terminal's ⌘ F must come last.
         workspace::init_terminal_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.on_app_quit(|_| async { worktree_tool::cleanup() }).detach();
+        // Nothing the app started outlives it: agents, what they ran, language
+        // servers, shells. Signals that end it get the same treatment.
+        reap::on_signals();
+        cx.on_app_quit(|_| {
+            worktree_tool::cleanup();
+            reap::all();
+            async {}
+        })
+        .detach();
         cx.set_menus(vec![
             Menu {
                 name: "Chat".into(),
@@ -143,11 +152,17 @@ fn main() {
         cx.spawn(async move |cx| {
             use futures::StreamExt;
             while let Some(urls) = to_open.next().await {
-                let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).filter(|p| p.is_file()).collect();
+                let paths: Vec<_> = urls.iter().filter_map(|u| file_path(u)).collect();
                 let _ = cx.update(|cx| {
                     for path in paths {
-                        let _ = workspace.update(cx, |s, cx| s.open_detached(path, cx));
+                        if path.is_dir() {
+                            // `chat .` from a terminal: open the folder as a project.
+                            let _ = workspace.update(cx, |s, cx| s.open_folder(path, cx));
+                        } else if path.is_file() {
+                            let _ = workspace.update(cx, |s, cx| s.open_detached(path, cx));
+                        }
                     }
+                    cx.activate(true);
                 });
             }
         })

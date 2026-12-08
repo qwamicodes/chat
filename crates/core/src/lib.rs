@@ -13,6 +13,7 @@ pub mod missions;
 pub mod model;
 pub mod notify;
 pub mod pasteboard;
+pub mod reap;
 pub mod remote;
 pub mod settings;
 pub mod stats;

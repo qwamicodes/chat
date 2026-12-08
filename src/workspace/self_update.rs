@@ -44,11 +44,16 @@ impl Workspace {
         .detach();
     }
 
-    /// Build and install Chat from its repository, then quit and open the new build.
+    /// Build and install Chat from its repository, then quit and open the new
+    /// build: at once when no turn is running, else when the last one ends.
     pub(super) fn install_and_restart(&mut self, cx: &mut Context<Self>) {
         let Some(repo) = self.own_repo.clone() else { return };
         if self.installing {
             return;
+        }
+        // A build already waiting on turns: a second click stops waiting.
+        if self.restart_pending {
+            return self.restart(cx);
         }
         self.installing = true;
         cx.notify();
@@ -79,33 +84,61 @@ impl Workspace {
                     s.show_toast("Couldn't install Chat", Some(e.into()), None, cx);
                     return;
                 }
-                // Edits left for ⌘ S would be lost: keep this build running for them.
-                if s.edits.keys().any(|p| s.needs_asking(p)) {
-                    s.show_toast(
-                        "Installed the new build",
-                        Some("Save or close your unsaved files, then quit and reopen Chat to use it.".into()),
-                        None,
-                        cx,
-                    );
+                // Restarting would cut short the turns still running: wait for the last one.
+                if s.any_thread_busy() {
+                    s.restart_pending = true;
+                    s.show_toast("Installed the new build", Some("Chat restarts once the last turn ends.".into()), None, cx);
                     return;
                 }
-                s.save_all_edits(cx);
-                // Open the new build once this one has gone.
-                let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open \"$2\"";
-                let reopen = Command::new("sh")
-                    .args(["-c", script, "sh", &std::process::id().to_string()])
-                    .arg(installed_app())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-                match reopen {
-                    Ok(_) => cx.quit(),
-                    Err(e) => s.show_toast("Installed, but couldn't restart", Some(e.to_string().into()), None, cx),
-                }
+                s.restart(cx);
             });
         })
         .detach();
+    }
+
+    fn any_thread_busy(&self) -> bool {
+        self.projects.iter().flat_map(|p| &p.threads).any(|t| t.state.busy())
+    }
+
+    /// The restart a build left waiting on running turns, once none is left.
+    pub(super) fn restart_when_idle(&mut self, cx: &mut Context<Self>) {
+        if self.restart_pending && !self.any_thread_busy() {
+            self.restart(cx);
+        }
+    }
+
+    /// Quit and open the installed build.
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        self.restart_pending = false;
+        cx.notify();
+        // Edits left for ⌘ S would be lost: keep this build running for them.
+        if self.edits.keys().any(|p| self.needs_asking(p)) {
+            self.show_toast(
+                "Installed the new build",
+                Some("Save or close your unsaved files, then quit and reopen Chat to use it.".into()),
+                None,
+                cx,
+            );
+            return;
+        }
+        self.save_all_edits(cx);
+        // Open the new build once this one has gone.
+        let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open \"$2\"";
+        let reopen = Command::new("sh")
+            .args(["-c", script, "sh", &std::process::id().to_string()])
+            .arg(installed_app())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match reopen {
+            Ok(waiting) => {
+                // Quitting stops what the app started: not this.
+                crate::reap::spare(waiting.id());
+                cx.quit()
+            }
+            Err(e) => self.show_toast("Installed, but couldn't restart", Some(e.to_string().into()), None, cx),
+        }
     }
 
     /// The rail's button for it, when a project is Chat's own repository.
@@ -121,7 +154,12 @@ impl Workspace {
             });
             return Some(button.into_any_element());
         }
-        let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, false, 0, Some("Build, install and restart Chat"), cap)
+        let (lit, tip) = if self.restart_pending {
+            (true, "Installed: restarts once the last turn ends. Click to restart now")
+        } else {
+            (false, "Build, install and restart Chat")
+        };
+        let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, lit, 0, Some(tip), cap)
             .on_click(cx.listener(|s, _, _, cx| s.install_and_restart(cx)));
         Some(button.into_any_element())
     }

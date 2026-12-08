@@ -289,7 +289,7 @@ impl Workspace {
                             .relative()
                             .flex_1()
                             .min_h_0()
-                            .child(div().id("launcher-items").size_full().overflow_y_scroll().track_scroll(&self.launcher.scroll).child(list))
+                            .child(div().id("launcher-items").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.launcher.scroll).child(list))
                             .vertical_scrollbar(&self.launcher.scroll),
                     ),
             )

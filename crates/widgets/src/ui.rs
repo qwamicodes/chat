@@ -11,6 +11,14 @@ use gpui_component::{
 pub const BAR: f32 = 34.;
 pub const RAIL: f32 = 52.;
 
+/// Keep a list that scrolls one way to that way. Left alone, gpui turns a purely
+/// sideways wheel or swipe into an up-and-down one (and the reverse), so a
+/// sideways scroll meant for the code under the pointer moves the page instead.
+pub fn own_axis<E: Styled>(mut e: E) -> E {
+    e.style().restrict_scroll_to_axis = Some(true);
+    e
+}
+
 pub fn row() -> Div {
     div().flex().items_center()
 }

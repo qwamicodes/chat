@@ -973,7 +973,7 @@ Add a body after a blank line only when the subject can't carry the why, as bull
                     .id("prefs-content")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().map(own_axis)
                     .track_scroll(&self.prefs_page_scroll)
                     .px(px(32.))
                     .pb(px(32.))

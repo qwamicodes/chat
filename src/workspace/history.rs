@@ -678,6 +678,7 @@ impl Workspace {
             }),
         )
         .track_scroll(history.scroll.clone())
+        .map(own_axis)
         .size_full();
         col().size_full().child(header).child(div().flex_1().min_h_0().child(list)).into_any_element()
     }
@@ -769,7 +770,7 @@ impl Workspace {
                     div()
                         .id("commit-message")
                         .max_h(px(120.))
-                        .overflow_y_scroll()
+                        .overflow_y_scroll().map(own_axis)
                         .text_size(px(crate::theme::scaled_ui(12.5)))
                         .line_height(relative(1.5))
                         .text_color(rgb(colors.muted))
@@ -849,7 +850,7 @@ impl Workspace {
                     .child(div().flex_1())
                     .child(stat(colors, adds, dels)),
             )
-            .child(div().id("commit-files").flex_1().min_h_0().overflow_y_scroll().child(col().pb_2().children(rows)))
+            .child(div().id("commit-files").flex_1().min_h_0().overflow_y_scroll().map(own_axis).child(col().pb_2().children(rows)))
             .into_any_element()
     }
 

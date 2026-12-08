@@ -451,16 +451,24 @@ impl Workspace {
         // Git's view of every folder in the project, by absolute path. Files the
         // agent edited outside any repository count as modified.
         let mut changed: HashMap<PathBuf, u8> = HashMap::new();
+        let mut repos: Vec<&Path> = Vec::new();
         for root in &roots {
             if let Some(Ok(snapshot)) = self.git_snapshots.get(root) {
+                repos.push(root);
+                repos.push(&snapshot.root);
                 for e in &snapshot.entries {
                     let status = if e.unstaged() { e.status(false) } else { e.status(true) };
                     changed.insert(snapshot.root.join(&e.path), status);
                 }
             }
         }
+        // Inside a repository git has the final word: a committed file is clean
+        // even though the thread's agent touched it.
         if let Some(thread) = self.current_thread() {
             for change in thread.changes() {
+                if repos.iter().any(|r| change.path.starts_with(r)) {
+                    continue;
+                }
                 changed.entry(change.path).or_insert(if change.old.is_none() { b'A' } else { b'M' });
             }
         }
@@ -493,6 +501,7 @@ impl Workspace {
         for (i, (depth, entry)) in rows.into_iter().enumerate() {
             let expanded = self.expanded.contains(&entry.path);
             let active = open.as_ref() == Some(&entry.path);
+            let selected = self.file_selected.as_ref() == Some(&entry.path);
             let lit = !whole && landing.as_ref().is_some_and(|d| entry.path.starts_with(d));
             let status = if entry.dir { inside(&entry.path) } else { changed.get(&entry.path).copied() };
             let mark = status.map(|s| change_mark(colors, s));
@@ -513,6 +522,8 @@ impl Workspace {
                     .cursor_pointer()
                     .when(active, |s| s.bg(rgb(colors.selected)))
                     .when(!active && landing.is_none(), |s| s.hover(|s| s.bg(rgb(colors.hover))))
+                    // The row ⌘ ⌫ would act on.
+                    .when(selected && !active && landing.is_none(), |s| s.bg(rgb(colors.hover)))
                     // Lit rows join up into one block.
                     .when(lit && !active, |s| s.bg(rgb(colors.blue_tint)).rounded_none())
                     // What git ignores fades back, unless it's the file open.
@@ -551,20 +562,23 @@ impl Workspace {
                     })
                     .on_mouse_down(MouseButton::Right, {
                         let path = path.clone();
-                        cx.listener(move |s, e: &MouseDownEvent, window, cx| s.file_menu(path.clone(), dir, e.position, window, cx))
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            // The page under the row has a menu of its own.
+                            cx.stop_propagation();
+                            s.file_selected = Some(path.clone());
+                            s.file_menu(path.clone(), dir, e.position, window, cx)
+                        })
+                    })
+                    // A row drags to another folder; a project's folder stays put.
+                    .when(!roots.contains(&path), |s| {
+                        let dragged = super::file_ops::DraggedFile { path: path.clone(), name: entry.name.clone(), dir };
+                        s.on_drag(dragged, |d, _, _, cx| cx.new(|_| d.clone()))
                     })
                     // Dragged over a folder, files go in; over a file, beside it.
-                    .on_drag_move::<ExternalPaths>({
-                        let probe = self.file_drop_probe.clone();
-                        let into = if dir { path.clone() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
-                        let over = dir.then(|| path.clone());
-                        move |e, _, _| {
-                            if e.bounds.contains(&e.event.position) {
-                                *probe.borrow_mut() = Some((into.clone(), over.clone()));
-                            }
-                        }
-                    })
+                    .on_drag_move::<ExternalPaths>(over_row(&self.file_drop_probe, &path, dir))
+                    .on_drag_move::<super::file_ops::DraggedFile>(over_row(&self.file_drop_probe, &path, dir))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.file_selected = Some(path.clone());
                         if dir {
                             s.toggle_folder(&path, cx)
                         } else {
@@ -573,23 +587,29 @@ impl Workspace {
                     })),
             );
         }
-        // The page hears a drag move before its rows: off the rows means the
-        // project's folder, when it has just one, and off the page nowhere. The
-        // rows say more, then it's all taken up at once.
-        let probe = self.file_drop_probe.clone();
         let weak = cx.weak_entity();
+        // Off the rows, new files go in the project's first folder.
+        let top = roots.first().cloned();
         list.min_h_full()
+            // A click here takes the keys, for ⌘ ⌫.
+            .track_focus(&self.files_focus)
             .when(whole, |s| s.bg(rgb(colors.blue_tint)))
-            .on_drag_move::<ExternalPaths>(move |e, _, cx| {
-                *probe.borrow_mut() = single.clone().filter(|_| e.bounds.contains(&e.event.position)).map(|root| (root, None));
-                let weak = weak.clone();
-                cx.defer(move |cx| {
-                    let _ = weak.update(cx, |s, cx| s.take_file_drop_probe(cx));
-                });
-            })
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                if let Some(top) = top.clone() {
+                    s.files_menu(top, e.position, window, cx);
+                }
+            }))
+            .on_drag_move::<ExternalPaths>(over_page(&self.file_drop_probe, &single, &weak))
+            .on_drag_move::<super::file_ops::DraggedFile>(over_page(&self.file_drop_probe, &single, &weak))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, window, cx| {
                 if let Some(drop) = s.file_drop.take() {
                     s.drop_files(paths.paths().to_vec(), drop.target, window, cx);
+                }
+                cx.notify();
+            }))
+            .on_drop(cx.listener(|s, dragged: &super::file_ops::DraggedFile, window, cx| {
+                if let Some(drop) = s.file_drop.take() {
+                    s.move_file(dragged.path.clone(), drop.target, window, cx);
                 }
                 cx.notify();
             }))
@@ -641,6 +661,11 @@ impl Workspace {
                 .child(label(colors, self.side.title()).flex_1())
                 .when(self.side == Side::Files && !self.current_project().roots().is_empty(), |s| {
                     s.child(
+                        icon_button("new-file", IconName::Plus, "New file")
+                            .debug_selector(|| "new-file".into())
+                            .on_click(cx.listener(|s, _, window, cx| s.new_file_here(window, cx))),
+                    )
+                    .child(
                         icon_button("find-in-files", IconName::Search, "Go to file · ⌘ ⇧ O")
                             .on_click(cx.listener(|s, _, window, cx| s.open_file_find(window, cx))),
                     )
@@ -672,7 +697,7 @@ impl Workspace {
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .child(div().id("side-page").size_full().overflow_y_scroll().track_scroll(&self.side_scroll).child(page))
+                .child(div().id("side-page").size_full().overflow_y_scroll().map(own_axis).track_scroll(&self.side_scroll).child(page))
                 .vertical_scrollbar(&self.side_scroll)
                 .into_any_element()
         };
@@ -685,6 +710,35 @@ impl Workspace {
             .when(finding, |s| s.child(self.file_find_box(colors, cx)))
             .child(body)
             .into_any_element()
+    }
+}
+
+/// What a drag over the Files page says to its probe.
+type FileProbe = Rc<RefCell<Option<(PathBuf, Option<PathBuf>)>>>;
+
+/// A drag of `T` over a row of the Files page: where it would land.
+fn over_row<T: 'static>(probe: &FileProbe, path: &Path, dir: bool) -> impl Fn(&DragMoveEvent<T>, &mut Window, &mut App) + 'static {
+    let probe = probe.clone();
+    let into = if dir { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_default() };
+    let over = dir.then(|| path.to_path_buf());
+    move |e, _, _| {
+        if e.bounds.contains(&e.event.position) {
+            *probe.borrow_mut() = Some((into.clone(), over.clone()));
+        }
+    }
+}
+
+/// A drag of `T` over the Files page itself, heard before its rows: off the
+/// rows means the project's folder, when it has just one, and off the page
+/// nowhere. The rows say more, then it's all taken up at once.
+fn over_page<T: 'static>(probe: &FileProbe, single: &Option<PathBuf>, weak: &WeakEntity<Workspace>) -> impl Fn(&DragMoveEvent<T>, &mut Window, &mut App) + 'static {
+    let (probe, single, weak) = (probe.clone(), single.clone(), weak.clone());
+    move |e, _, cx| {
+        *probe.borrow_mut() = single.clone().filter(|_| e.bounds.contains(&e.event.position)).map(|root| (root, None));
+        let weak = weak.clone();
+        cx.defer(move |cx| {
+            let _ = weak.update(cx, |s, cx| s.take_file_drop_probe(cx));
+        });
     }
 }
 

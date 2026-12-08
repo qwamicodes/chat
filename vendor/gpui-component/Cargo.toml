@@ -72,7 +72,7 @@ tree-sitter-languages = [
     "dep:tree-sitter-yaml",
     "dep:tree-sitter-zig",
 ]
-webview = ["dep:wry"]
+webview = ["dep:wry", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-core-foundation"]
 
 [lib]
 name = "gpui_component"
@@ -299,6 +299,21 @@ version = "1.10"
 version = "0.53.3"
 optional = true
 package = "lb-wry"
+
+# (chat) The browser tab hosts its WKWebView in a view of its own, to scale it.
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "0.6"
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+features = ["NSView", "NSResponder"]
+optional = true
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+features = ["CFCGTypes"]
+optional = true
 
 [dev-dependencies.gpui]
 version = "0.2.2"

@@ -164,7 +164,7 @@ impl Workspace {
         let mut rows = col()
             .id("slash-command-rows")
             .max_h(px(168.))
-            .overflow_y_scroll()
+            .overflow_y_scroll().map(own_axis)
             .track_scroll(&self.command_scroll);
         for (i, (name, description)) in matches.into_iter().enumerate() {
             let name = name.clone();

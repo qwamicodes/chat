@@ -114,7 +114,7 @@ impl Palette {
                 panel: 0xf6f6f7,
                 border: 0xe0e0e3,
                 row_border: 0xededef,
-                text: 0x2c2d31,
+                text: 0x404249,
                 muted: 0x76787f,
                 quiet: 0xa2a4aa,
                 blue: 0x2f6fde,

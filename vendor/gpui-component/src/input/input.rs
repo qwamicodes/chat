@@ -193,9 +193,11 @@ impl Input {
                 .unwrap_or(px(0.)),
         };
 
+        // (chat) The find bar floats over the editor's corner: after the
+        // text, so it's drawn above it.
         v_flex()
             .size_full()
-            .children(state.search_panel.clone())
+            .relative()
             .child(div().flex_1().child(input_state.clone()).map(|this| {
                 if let Some(last_layout) = state.last_layout.as_ref() {
                     let left = if last_layout.line_number_width.is_zero() {
@@ -229,6 +231,7 @@ impl Input {
                     this
                 }
             }))
+            .children(state.search_panel.clone())
     }
 }
 

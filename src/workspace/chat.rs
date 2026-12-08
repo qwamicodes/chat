@@ -10,6 +10,58 @@ pub(super) const COLUMN: f32 = 760.;
 /// The chat column, which takes files dropped on it, and its composer, which shows it will.
 pub(super) const CHAT_DROP: &str = "chat-drop";
 
+/// The thread's transcript, as a list that lays out only the rows in view (and
+/// a little around them), so a long thread costs no more per frame than a
+/// short one. Its rows are `Shown::rows`, then one last item for what follows
+/// the blocks: queued messages, the spinner, a problem, the changes card.
+#[derive(Clone)]
+pub(super) struct Transcript(pub ListState);
+
+impl Transcript {
+    pub(super) fn new() -> Self {
+        Self(ListState::new(0, ListAlignment::Top, px(400.)))
+    }
+    /// Where the transcript was last drawn.
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.0.viewport_bounds()
+    }
+    /// How far it's scrolled, as a scroll handle has it: zero at the top,
+    /// negative further down.
+    pub(super) fn offset(&self) -> Point<Pixels> {
+        self.0.scroll_px_offset_for_scrollbar()
+    }
+    /// How far it scrolls, as measured so far.
+    pub(super) fn max_offset(&self) -> Size<Pixels> {
+        self.0.max_offset_for_scrollbar()
+    }
+    /// Show the end: the list lays out from it upwards on the next frame.
+    pub(super) fn scroll_to_bottom(&self) {
+        self.0.scroll_to(ListOffset { item_ix: self.0.item_count(), offset_in_item: px(0.) });
+    }
+    /// Scroll to `offset`, as a scroll handle takes it.
+    #[cfg(test)]
+    pub(super) fn set_offset(&self, offset: Point<Pixels>) {
+        if offset.y >= px(0.) {
+            self.0.scroll_to(ListOffset::default());
+        } else {
+            self.0.set_offset_from_scrollbar(offset);
+        }
+    }
+    /// Move the view down by `distance` (up when negative).
+    pub(super) fn scroll_by(&self, distance: Pixels) {
+        self.0.scroll_by(distance);
+    }
+}
+
+/// What the transcript list was last told it holds: whose rows, which, and
+/// at what text sizes, so a change re-measures only what it needs to.
+#[derive(Default)]
+pub(super) struct Shown {
+    thread: Option<usize>,
+    pub(super) rows: Vec<super::transcript::Row>,
+    sizes: (u32, u32),
+}
+
 impl Workspace {
     /// What a finished turn left behind, with the way into reviewing it.
 /// What of a thread's changes is still uncommitted, as the Changes page
@@ -108,10 +160,6 @@ impl Workspace {
         let Some(thread) = self.current_thread() else {
             return empty(colors, Glyph::Message, "No thread selected", "Pick a thread on the left, or start a new one with ⌘ N.").into_any_element();
         };
-        // The column gets its width in pixels, from the last frame's bounds. With a
-        // percentage width GPUI sized the column before its text had wrapped, so the
-        // scroll range stopped short of the last lines.
-        let available = self.transcript.bounds().size.width;
         // Where the selection was last painted, for its "Add to chat" button,
         // before text records where it lands this time.
         // A comment being written shows by its quote, in place of the button.
@@ -123,68 +171,19 @@ impl Workspace {
                 None => (!selection.is_empty() && !selection.dragging).then(|| selection.ends()),
             }
         };
-        // Built before the segments are forgotten: it counts matches in them.
+        self.sync_transcript_rows(thread);
+        // Pinned to the end, the view stays there as output streams in.
+        if self.follow && self.holding_transcript.is_none() {
+            self.transcript.scroll_to_bottom();
+        }
+        // Found among the segments drawn last frame, before they're forgotten:
+        // the match being stepped to, then the bar counting them all.
+        self.resolve_find(window);
         let find_bar = self.thread_find_open.then(|| self.thread_find_bar(colors, cx));
-        // A long thread lays out its latest page, with "Show earlier" above it.
-        let from = self.page_from(thread);
-        self.keep_place_after_earlier(window);
         // A picked search result is found among them too.
         self.resolve_reveal(window, colors);
         self.selection.borrow_mut().forget_layout();
         self.mark_quotes(thread.id, colors, cx);
-        let mut list = col().px_5().pt_3().pb_5().gap(px(6.)).map(|s| {
-            if available > px(0.) { s.w(available.min(px(COLUMN))) } else { s.w_full().max_w(px(COLUMN)) }
-        });
-        if from > 0 {
-            list = list.child(self.show_earlier(colors, thread.id, from, cx));
-        }
-        list = list.children(self.block_rows(window, colors, thread.id, &thread.blocks, from, thread.is_active(), true, cx));
-        for (n, queued) in thread.queued.iter().enumerate() {
-            list = list.child(self.queued_block(colors, n, &queued.shown));
-        }
-        if thread.state == ThreadState::Running {
-            list = list.child(
-                row()
-                    .h(px(28.))
-                    .gap_2()
-                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                    .text_color(rgb(colors.muted))
-                    .child(spinner(colors))
-                    .child(if thread.ready { "Working…" } else { "Starting the agent…" })
-                    .child(div().text_color(rgb(colors.quiet)).child("esc to interrupt")),
-            );
-        }
-        if let Some(problem) = &thread.problem {
-            list = list.child(
-                row()
-                    .items_start()
-                    .py(px(4.))
-                    .gap_2()
-                    .text_size(px(crate::theme::scaled_ui(12.5)))
-                    .child(row().h(px(19.)).child(icon(IconName::TriangleAlert).size(px(13.)).text_color(rgb(colors.red))))
-                    .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(problem.clone())),
-            );
-        }
-        if thread.state == ThreadState::Done
-            && let Some((files, adds, dels)) = self.thread_uncommitted(thread, cx)
-        {
-            // Every turn at once: from before the first to after the latest.
-            let snapshots: Vec<&crate::model::TurnChanges> = thread
-                .blocks
-                .iter()
-                .filter_map(|b| match b {
-                    Block::TurnEnded { changes: Some(c), .. } => Some(c),
-                    _ => None,
-                })
-                .collect();
-            let span = match (snapshots.first(), snapshots.last()) {
-                (Some(first), Some(last)) if first.root == last.root => {
-                    Some(TabKind::TurnDiff { root: last.root.clone(), start: first.start.clone(), end: last.end.clone(), path: None })
-                }
-                _ => None,
-            };
-            list = list.child(self.changes_card(colors, files, adds, dels, span, cx));
-        }
         let transcript = if thread.blocks.is_empty() && thread.problem.is_none() {
             col()
                 .flex_1()
@@ -195,18 +194,12 @@ impl Workspace {
                 .child(super::retro_mac::RetroMac::new(colors, self.composer.read(cx).value().replace(super::composer::doc::OBJ, "")))
                 .into_any_element()
         } else {
+            // Only the rows in view are laid out, however long the thread.
+            let rows = gpui::list(self.transcript.0.clone(), cx.processor(|s: &mut Self, ix: usize, window, cx| s.transcript_item(ix, window, cx)))
+                .size_full();
             let transcript = div()
                 .id("transcript")
                 .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.transcript)
-                // A sideways swipe belongs to the code block under it. Unrestricted,
-                // gpui turns a purely sideways delta into an up-and-down one here,
-                // and the transcript jumps away from the block being scrolled.
-                .map(|mut d| {
-                    d.style().restrict_scroll_to_axis = Some(true);
-                    d
-                })
                 // Any scroll up lets go of the end; reaching it again takes hold.
                 .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, _| {
                     let dy = e.delta.pixel_delta(px(16.)).y;
@@ -239,7 +232,7 @@ impl Workspace {
                     s.selection.borrow_mut().dragging = false;
                     cx.notify();
                 }))
-                .child(list.mx_auto());
+                .child(rows);
             // The scrollbar moves the view without wheel events: a drag that ends
             // off the end lets go of it, and one that ends at the end takes hold.
             // A click that doesn't move the view leaves `follow` as it was.
@@ -261,7 +254,7 @@ impl Workspace {
                 .capture_any_mouse_up(cx.listener(move |s, _, _, cx| release(s, cx)))
                 .on_mouse_up_out(MouseButton::Left, cx.listener(move |s, _, _, cx| release(s, cx)))
                 .child(transcript)
-                .vertical_scrollbar(&self.transcript)
+                .vertical_scrollbar(&self.transcript.0)
                 .into_any_element()
         };
         col()
@@ -298,5 +291,105 @@ impl Workspace {
             }))
             .child(div().flex_shrink_0().w_full().child(self.composer_view(colors, thread, window, cx)))
             .into_any_element()
+    }
+
+    /// Tell the transcript list which rows the thread shows now. A new thread
+    /// starts afresh; otherwise only rows that changed are measured again, so
+    /// rows scrolled away keep their heights and the view stays where it is.
+    fn sync_transcript_rows(&self, thread: &Thread) {
+        use super::transcript::Row;
+        let rows = self.row_plan(thread.id, &thread.blocks, thread.is_active());
+        let sizes = (crate::theme::scaled_ui(100.).to_bits(), crate::theme::mono_size().to_bits());
+        let mut shown = self.shown.borrow_mut();
+        let list = &self.transcript.0;
+        if shown.thread != Some(thread.id) {
+            list.reset(rows.len() + 1);
+            // What was drawn last belonged to another thread.
+            self.selection.borrow_mut().forget_texts();
+        } else if shown.sizes != sizes {
+            // Text drawn at another size: every row measures anew, from where
+            // the view is.
+            let top = list.logical_scroll_top();
+            list.splice(0..list.item_count(), rows.len() + 1);
+            list.scroll_to(top);
+        } else if shown.rows != rows {
+            let (old, new): (&[Row], &[Row]) = (&shown.rows, &rows);
+            let same_start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+            let most = old.len().min(new.len()) - same_start;
+            let same_end = old.iter().rev().zip(new.iter().rev()).take(most).take_while(|(a, b)| a == b).count();
+            list.splice(same_start..old.len() - same_end, new.len() - same_end - same_start);
+        }
+        *shown = Shown { thread: Some(thread.id), rows, sizes };
+    }
+
+    /// Item `ix` of the transcript list: a row in the column, or after the
+    /// last row, what follows the blocks.
+    fn transcript_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let Some(thread) = self.current_thread() else { return div().into_any_element() };
+        let row = self.shown.borrow().rows.get(ix).copied();
+        let column = col().w_full().max_w(px(COLUMN)).mx_auto().px_5().when(ix == 0, |s| s.pt_3());
+        let content = match row {
+            Some(at) => {
+                let on_link = self.link_opener(cx);
+                let now = chrono::Local::now();
+                column.pb(px(6.)).child(self.render_row(window, colors, thread.id, &thread.blocks, at, true, now, &on_link, cx))
+            }
+            None => column.pb_5().gap(px(6.)).children(self.transcript_footer(colors, thread, cx)),
+        };
+        div().w_full().child(content).into_any_element()
+    }
+
+    /// What follows a thread's blocks: messages waiting their turn, that the
+    /// agent is working, what went wrong, and what the turn changed.
+    fn transcript_footer(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Vec<Div> {
+        let mut items = Vec::new();
+        for (n, queued) in thread.queued.iter().enumerate() {
+            items.push(self.queued_block(colors, n, &queued.shown));
+        }
+        if thread.state == ThreadState::Running {
+            items.push(
+                row()
+                    .h(px(28.))
+                    .gap_2()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .text_color(rgb(colors.muted))
+                    .child(spinner(colors))
+                    .child(if thread.ready { "Working…" } else { "Starting the agent…" })
+                    .child(div().text_color(rgb(colors.quiet)).child("esc to interrupt")),
+            );
+        }
+        if let Some(problem) = &thread.problem {
+            items.push(
+                row()
+                    .items_start()
+                    .py(px(4.))
+                    .gap_2()
+                    .text_size(px(crate::theme::scaled_ui(12.5)))
+                    .child(row().h(px(19.)).child(icon(IconName::TriangleAlert).size(px(13.)).text_color(rgb(colors.red))))
+                    .child(div().flex_1().min_w_0().line_height(relative(1.5)).child(problem.clone())),
+            );
+        }
+        if thread.state == ThreadState::Done
+            && let Some((files, adds, dels)) = self.thread_uncommitted(thread, cx)
+        {
+            // Every turn at once: from before the first to after the latest.
+            let snapshots: Vec<&crate::model::TurnChanges> = thread
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::TurnEnded { changes: Some(c), .. } => Some(c),
+                    _ => None,
+                })
+                .collect();
+            let span = match (snapshots.first(), snapshots.last()) {
+                (Some(first), Some(last)) if first.root == last.root => {
+                    Some(TabKind::TurnDiff { root: last.root.clone(), start: first.start.clone(), end: last.end.clone(), path: None })
+                }
+                _ => None,
+            };
+            items.push(self.changes_card(colors, files, adds, dels, span, cx));
+        }
+        items
     }
 }

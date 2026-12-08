@@ -1,4 +1,4 @@
-use std::{ops::Deref, rc::Rc};
+use std::{cell::Cell, ops::Deref, rc::Rc};
 
 use wry::{
     Rect,
@@ -19,6 +19,7 @@ use crate::PixelsExt;
 pub struct WebView {
     focus_handle: FocusHandle,
     webview: Rc<wry::WebView>,
+    host: Rc<Host>,
     visible: bool,
     bounds: Bounds<Pixels>,
 }
@@ -26,6 +27,82 @@ pub struct WebView {
 impl Drop for WebView {
     fn drop(&mut self) {
         self.hide();
+        self.host.remove();
+    }
+}
+
+/// (chat) Where the native view sits. On macOS the WKWebView is hosted in a
+/// plain view of its own: the host takes the place it's given, and the page
+/// is laid out `1 / scale` times larger and drawn scaled down into it (the
+/// host's bounds are scaled), so a screen bigger than the pane is laid out at
+/// its true size, at the screen's own pixel ratio, and clicks land where
+/// they're drawn. WebKit's page zoom does neither: it scales CSS pixels, so
+/// devicePixelRatio drops and its minimum font size swells small text.
+struct Host {
+    #[cfg(target_os = "macos")]
+    view: Option<objc2::rc::Retained<objc2_app_kit::NSView>>,
+    webview: Rc<wry::WebView>,
+    scale: Cell<f64>,
+}
+
+impl Host {
+    fn new(webview: Rc<wry::WebView>) -> Self {
+        #[cfg(target_os = "macos")]
+        let view = (|| {
+            use objc2_app_kit::NSView;
+            use wry::WebViewExtMacOS;
+            let mtm = objc2::MainThreadMarker::new()?;
+            let page = webview.webview();
+            let parent = unsafe { page.superview() }?;
+            let host = NSView::new(mtm);
+            host.setAutoresizesSubviews(false);
+            parent.addSubview(&host);
+            page.removeFromSuperview();
+            host.addSubview(&page);
+            Some(host)
+        })();
+        Self {
+            #[cfg(target_os = "macos")]
+            view,
+            webview,
+            scale: Cell::new(1.),
+        }
+    }
+
+    /// Lay the view at `(x, y)`, `width` by `height` points, in the window.
+    fn place(&self, x: f64, y: f64, width: f64, height: f64) {
+        #[cfg(target_os = "macos")]
+        if let Some(host) = &self.view {
+            use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            use wry::WebViewExtMacOS;
+            let Some(parent) = (unsafe { host.superview() }) else { return };
+            let y = if parent.isFlipped() { y } else { parent.frame().size.height - y - height };
+            let scale = self.scale.get().max(0.01);
+            let page = CGSize::new(width / scale, height / scale);
+            host.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)));
+            host.setBoundsSize(page);
+            self.webview.webview().setFrame(CGRect::new(CGPoint::new(0., 0.), page));
+            return;
+        }
+        let _ = self.webview.set_bounds(Rect {
+            size: dpi::Size::Logical(LogicalSize { width, height }),
+            position: dpi::Position::Logical(dpi::LogicalPosition::new(x, y)),
+        });
+    }
+
+    fn set_visible(&self, visible: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(host) = &self.view {
+            host.setHidden(!visible);
+        }
+        let _ = self.webview.set_visible(visible);
+    }
+
+    fn remove(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(host) = &self.view {
+            host.removeFromSuperview();
+        }
     }
 }
 
@@ -33,26 +110,50 @@ impl WebView {
     /// Create a new WebView from a wry WebView.
     pub fn new(webview: wry::WebView, _: &mut Window, cx: &mut App) -> Self {
         let _ = webview.set_bounds(Rect::default());
+        let webview = Rc::new(webview);
 
         Self {
             focus_handle: cx.focus_handle(),
             visible: true,
             bounds: Bounds::default(),
-            webview: Rc::new(webview),
+            host: Rc::new(Host::new(webview.clone())),
+            webview,
         }
     }
 
     /// Show the webview.
     pub fn show(&mut self) {
-        let _ = self.webview.set_visible(true);
+        self.host.set_visible(true);
         self.visible = true;
     }
 
     /// Hide the webview.
     pub fn hide(&mut self) {
         _ = self.webview.focus_parent();
-        _ = self.webview.set_visible(false);
+        self.host.set_visible(false);
         self.visible = false;
+    }
+
+    /// (chat) Show or hide the native view for a moment, as for a picture,
+    /// without changing whether the element shows it.
+    pub fn set_native_visible(&self, visible: bool) {
+        self.host.set_visible(visible);
+    }
+
+    /// (chat) Lay the native view at `(x, y)`, `width` by `height` points in
+    /// the window, as a page out of sight is.
+    pub fn place(&self, x: f64, y: f64, width: f64, height: f64) {
+        self.host.place(x, y, width, height);
+    }
+
+    /// (chat) How far the page is drawn scaled down: it's laid out at the
+    /// view's size divided by this. Takes effect when it's next laid out.
+    pub fn set_scale(&self, scale: f64) {
+        self.host.scale.set(scale);
+    }
+
+    pub fn scale(&self) -> f64 {
+        self.host.scale.get()
     }
 
     /// Get whether the webview is visible.
@@ -117,20 +218,20 @@ impl Render for WebView {
                 .absolute()
                 .size_full()
             })
-            .child(WebViewElement::new(self.webview.clone(), view, window, cx))
+            .child(WebViewElement::new(self.host.clone(), view, window, cx))
     }
 }
 
 /// A webview element can display a wry webview.
 pub struct WebViewElement {
     parent: Entity<WebView>,
-    view: Rc<wry::WebView>,
+    view: Rc<Host>,
 }
 
 impl WebViewElement {
-    /// Create a new webview element from a wry WebView.
-    pub fn new(
-        view: Rc<wry::WebView>,
+    /// Create a new webview element from a wry WebView's host.
+    fn new(
+        view: Rc<Host>,
         parent: Entity<WebView>,
         _window: &mut Window,
         _cx: &mut App,
@@ -199,12 +300,7 @@ impl Element for WebViewElement {
         };
         let (x, width) = inward(bounds.origin.x.as_f32(), (bounds.origin.x + bounds.size.width).as_f32());
         let (y, height) = inward(bounds.origin.y.as_f32(), (bounds.origin.y + bounds.size.height).as_f32());
-        self.view
-            .set_bounds(Rect {
-                size: dpi::Size::Logical(LogicalSize { width, height }),
-                position: dpi::Position::Logical(dpi::LogicalPosition::new(x, y)),
-            })
-            .unwrap();
+        self.view.place(x, y, width, height);
 
         // Create a hitbox to handle mouse event
         Some(window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
@@ -222,7 +318,7 @@ impl Element for WebViewElement {
     ) {
         let bounds = hitbox.clone().map(|h| h.bounds).unwrap_or(bounds);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            let webview = self.view.clone();
+            let webview = self.view.webview.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
                 if !bounds.contains(&event.position) {
                     // Click white space to blur the input focus

@@ -377,6 +377,21 @@ mod tests {
     use super::{Mentions, replace_file_mentions};
     use std::path::Path;
 
+    use super::super::composer::Draft;
+    use super::super::mentions::path_mention as file_mention;
+
+    #[test]
+    fn dropped_project_file_shows_only_its_name_and_sends_its_path() {
+        let mention = file_mention(Path::new("/project/src/main.rs"), Some(Path::new("/project")));
+        assert_eq!(mention.label, "main.rs");
+        let mut draft = Draft::plain("see ");
+        draft.push_chip(mention);
+        assert_eq!(replace_file_mentions(&draft, Mentions::Names), "see main.rs");
+        assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "see @src/main.rs");
+        let chip = replace_file_mentions(&draft, Mentions::Chips);
+        assert!(chip.starts_with("see [main.rs](<chip:") && chip.ends_with("|@src/main.rs>)"));
+    }
+
     #[test]
     fn dropped_screenshot_chip_points_at_its_kept_copy() {
         let shot = Path::new("/var/folders/x/T/TemporaryItems/NSIRD_screencaptureui_x/Screenshot 1.png");
@@ -392,20 +407,6 @@ mod tests {
         // the copy's whole path, which is what attaches it as an image.
         let draft = super::dropped_paths(&[shot.to_path_buf()], Some(Path::new("/config")), keep);
         assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "@/config/images/00ab.png ");
-    }
-    use super::super::composer::Draft;
-    use super::super::mentions::path_mention as file_mention;
-
-    #[test]
-    fn dropped_project_file_shows_only_its_name_and_sends_its_path() {
-        let mention = file_mention(Path::new("/project/src/main.rs"), Some(Path::new("/project")));
-        assert_eq!(mention.label, "main.rs");
-        let mut draft = Draft::plain("see ");
-        draft.push_chip(mention);
-        assert_eq!(replace_file_mentions(&draft, Mentions::Names), "see main.rs");
-        assert_eq!(replace_file_mentions(&draft, Mentions::Paths), "see @src/main.rs");
-        let chip = replace_file_mentions(&draft, Mentions::Chips);
-        assert!(chip.starts_with("see [main.rs](<chip:") && chip.ends_with("|@src/main.rs>)"));
     }
 
     #[test]
