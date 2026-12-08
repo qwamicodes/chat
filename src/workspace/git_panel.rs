@@ -1105,8 +1105,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The Changes page's Git actions: pull, and merging or rebasing on
-    /// another branch, each from a list of branches.
+    /// The Changes page's Git actions: pull, merging or rebasing on another
+    /// branch (each from a list of branches), and stashing.
     fn git_actions(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let trigger = row()
@@ -1118,7 +1118,7 @@ impl Workspace {
             .text_color(rgb(colors.muted))
             .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
             .child(icon(IconName::Ellipsis).size(px(14.)))
-            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Pull, merge or rebase").build(w, cx));
+            .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("Pull, merge, rebase or stash").build(w, cx));
         self.popover_trigger("git-actions", trigger, Corner::TopRight, 280., None, |s, weak, _| {
             let Some(snapshot) = s.git_snapshot() else { return Vec::new() };
             let busy = s.git_busy || s.current_thread().is_some_and(|t| t.is_active());
@@ -1180,6 +1180,38 @@ impl Workspace {
             entries.push(crate::menu::Entry::Item(
                 crate::menu::Item::new(format!("Rebase {current} onto")).icon(Glyph::Branch).disabled(busy).submenu(submenu(false)),
             ));
+            // Stashing lives here too, not only behind the small icon by the commit box.
+            let changed = !snapshot.entries.is_empty();
+            let staged = snapshot.entries.iter().any(|e| e.staged());
+            let conflicted = snapshot.entries.iter().any(|e| e.conflict());
+            let can_stash = changed && !conflicted && !busy;
+            entries.push(crate::menu::Entry::Separator);
+            entries.push(crate::menu::Entry::Label("Stash".into()));
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Stash all changes")
+                    .icon(Glyph::Archive)
+                    .description("Untracked files included")
+                    .disabled(!can_stash)
+                    .on_click(run(Operation::Stash { staged_only: false })),
+            ));
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Stash staged changes")
+                    .icon(Glyph::Archive)
+                    .description("Leaves unstaged and untracked files as they are")
+                    .disabled(!can_stash || !staged)
+                    .on_click(run(Operation::Stash { staged_only: true })),
+            ));
+            if let Some(latest) = snapshot.stashes.first() {
+                let what = if latest.message.is_empty() { "Stashed changes".to_string() } else { latest.message.clone() };
+                entries.push(crate::menu::Entry::Item(
+                    crate::menu::Item::new("Pop latest stash")
+                        .icon(Glyph::Archive)
+                        .detail(latest.when.clone())
+                        .description(what)
+                        .disabled(busy)
+                        .on_click(run(Operation::StashPop(latest.index))),
+                ));
+            }
             entries
         }, cx)
     }
@@ -1455,6 +1487,8 @@ impl Workspace {
             return div().min_w_0().child(trigger);
         }
         let root = snapshot.root.clone();
+        // The anchor around a trigger doesn't shrink; this one must, so a long
+        // branch name gives way in a narrow panel instead of pushing the rest out.
         self.popover_trigger(BRANCH_SWITCHER, trigger, Corner::BottomLeft, 300., Some("Switch to or create a branch…"), move |s, weak, _| {
             use crate::menu::{Entry, Item};
             let Some(snapshot) = s.git_snapshot().filter(|snap| snap.root == root) else { return vec![] };
@@ -1522,6 +1556,8 @@ impl Workspace {
             }
             out
         }, cx)
+        .flex_shrink()
+        .min_w_0()
     }
 
     /// Puts changes aside: all of them, untracked files included, or only what is staged.
@@ -2470,8 +2506,8 @@ impl Workspace {
             .child(self.branch_switcher(colors, snapshot, cx))
             .child(div().flex_1())
             .when(!visible.is_empty(), |s| {
-                s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })))
-                    .child(stat(colors, adds, dels))
+                s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })).flex_shrink_0())
+                    .child(stat(colors, adds, dels).flex_shrink_0())
             })
             .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx));
         page.child(summary).child(commit_box).children(footer)

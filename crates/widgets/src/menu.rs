@@ -445,6 +445,8 @@ impl Render for Menu {
                     let highlighted = self.highlighted == Some(i);
                     let has_sub = item.submenu.is_some();
                     let rows = self.rows.clone();
+                    // Without a description the detail sits at the row's end, whole.
+                    let side_detail = item.description.is_none().then(|| item.detail.clone()).flatten();
                     div()
                         .id(("menu-item", i))
                         .relative()
@@ -487,9 +489,33 @@ impl Render for Menu {
                                 .when(item.description.is_some(), |s| s.py(px(5.)).gap(px(1.)))
                                 .child(
                                     div()
-                                        .truncate()
-                                        .when_some(item.font, |s, f| s.font_family(f))
-                                        .child(item.label),
+                                        .flex()
+                                        .items_baseline()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .max_w_full()
+                                                .truncate()
+                                                .when_some(item.font, |s, f| s.font_family(f))
+                                                .child(item.label),
+                                        )
+                                        // With a description below, the detail rides on the
+                                        // label's line and shortens, so a long one (a branch
+                                        // name) can't squeeze the description to a sliver.
+                                        .when_some(side_detail.is_none().then_some(item.detail.clone()).flatten(), |s, d| {
+                                            s.child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_right()
+                                                    .text_size(px(crate::theme::scaled_ui(12.)))
+                                                    .text_color(rgb(colors.muted))
+                                                    .child(d),
+                                            )
+                                        }),
                                 )
                                 .when_some(item.description, |s, d| {
                                     s.child(
@@ -509,7 +535,7 @@ impl Render for Menu {
                                     .text_color(rgb(colors.blue)),
                             )
                         })
-                        .when_some(item.detail, |s, d| {
+                        .when_some(side_detail, |s, d| {
                             s.child(
                                 div()
                                     .flex_shrink_0()
