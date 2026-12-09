@@ -495,6 +495,9 @@ pub struct Workspace {
     git_diff_sides: HashMap<(PathBuf, bool), bool>,
     /// Threads, by id, a helper agent is naming again.
     retitling: HashSet<usize>,
+    /// The model and effort settings each agent last offered, by agent index,
+    /// for choosing what its one-off helpers run on.
+    agent_settings: HashMap<usize, Vec<Setting>>,
     /// The field at the foot of the thread list for jotting a note.
     note_input: Entity<InputState>,
     /// The notes section is folded down to its heading.
@@ -768,6 +771,7 @@ impl Workspace {
             note_input,
             notes_folded: false,
             retitling: HashSet::new(),
+            agent_settings: HashMap::new(),
             note_edit_input,
             editing_note: None,
             picked_notes: Default::default(),
@@ -1790,6 +1794,12 @@ impl Workspace {
             let known = self.limits.entry(thread.agent).or_default();
             for limit in limits {
                 known.insert(limit.window.clone(), limit.clone());
+            }
+        }
+        if let Event::Ready { settings, .. } | Event::Settings(settings) = &event {
+            let offered: Vec<Setting> = settings.iter().filter(|s| matches!(s.role, Role::Model | Role::Effort)).cloned().collect();
+            if !offered.is_empty() {
+                self.agent_settings.insert(thread.agent, offered);
             }
         }
         let was_busy = thread.state.busy();

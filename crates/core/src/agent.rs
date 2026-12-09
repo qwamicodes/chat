@@ -586,8 +586,10 @@ pub fn connect(
 /// Ask an agent one thing in a session of its own and return its reply. It
 /// is given no tools of Chat's and every permission it asks for is refused,
 /// so it can only answer from the prompt. The agent stops once it has replied.
-pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String) -> Result<String, String> {
-    let (commands, mut events, run) = connect(spec, cwd, Vec::new(), None, Vec::new(), None, None);
+/// `picks` are setting ids and values, such as a model and its effort, for
+/// the session to use instead of the agent's defaults.
+pub async fn ask_once(spec: AgentSpec, cwd: PathBuf, prompt: String, picks: Vec<(String, String)>) -> Result<String, String> {
+    let (commands, mut events, run) = connect(spec, cwd, Vec::new(), None, picks, None, None);
     // Commands wait until the session is ready.
     let _ = commands.unbounded_send(Command::Prompt(prompt));
     let collect = async move {
@@ -841,6 +843,22 @@ async fn run(
                     (session.session_id, session.config_options, session.modes, history)
                 }
             };
+            // Put the session on the model and effort asked for before it takes
+            // a prompt; one it doesn't offer, or refuses, stays as it was.
+            let mut options = options;
+            for (id, value) in &picks {
+                let offered = settings(options.clone().unwrap_or_default(), None)
+                    .into_iter()
+                    .find(|s| &s.id == id)
+                    .is_some_and(|s| &s.current != value && s.choices.iter().any(|c| &c.id == value));
+                if !offered {
+                    continue;
+                }
+                let request = SetSessionConfigOptionRequest::new(session_id.clone(), id.clone(), value.as_str());
+                if let Ok(response) = connection.send_request(request).block_task().await {
+                    options = Some(response.config_options);
+                }
+            }
             let _ = events.unbounded_send(Event::Ready {
                 agent: ready.agent_info.map(|i| i.title.unwrap_or(i.name)).unwrap_or_else(|| spec.name.clone()),
                 session: session_id.to_string(),

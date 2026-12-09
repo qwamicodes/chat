@@ -8,6 +8,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+pub mod divide;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,

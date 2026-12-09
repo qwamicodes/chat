@@ -755,6 +755,13 @@ impl Workspace {
                 self.commit_instructions_control(cx).into_any_element(),
             ),
             row(
+                Git,
+                "Commits",
+                "Commit message model",
+                "The model and thinking level the ✦ button's agent writes commit messages with, for the default agent. Agent's default leaves it as the agent starts.",
+                self.commit_picks_control(cx).into_any_element(),
+            ),
+            row(
                 Chat,
                 "Missions",
                 "Missions",
@@ -763,6 +770,82 @@ impl Workspace {
             ),
         ]);
         rows
+    }
+
+    /// The commit message writer's model and thinking level, for the default agent.
+    fn commit_picks_control(&self, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let agent = self.settings.agents.get(self.settings.agent).map(|a| a.name.clone()).unwrap_or_default();
+        let listed = self.agent_settings.contains_key(&self.settings.agent);
+        col()
+            .w(px(CONTROL))
+            .gap(px(6.))
+            .child(self.commit_pick_picker(Role::Model, "pref-commit-model", "pref-commit-model-button", cx))
+            .child(self.commit_pick_picker(Role::Effort, "pref-commit-effort", "pref-commit-effort-button", cx))
+            .when(!listed, |c| {
+                c.child(label(colors, &format!("Open a thread with {agent} to list its choices")).text_size(px(crate::theme::scaled_ui(11.5))))
+            })
+    }
+
+    /// One of the commit writer's settings, `role` saying which, as a picker:
+    /// the agent's default, then what the agent last offered for it.
+    fn commit_pick_picker(&self, role: Role, id: &'static str, button: &'static str, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let what = if role == Role::Model { "Model" } else { "Thinking" };
+        let shown = commit_pick(self, role).map_or_else(
+            || "Agent's default".to_string(),
+            |(setting, value)| {
+                setting.and_then(|s| s.choices.iter().find(|c| c.id == value).map(|c| c.name.clone())).unwrap_or(value)
+            },
+        );
+        self.popover_trigger(
+            id,
+            picker(colors, button, crate::theme::ui_font(), format!("{what}: {shown}").into()),
+            Corner::TopRight,
+            CONTROL,
+            None,
+            move |s, weak, _| {
+                let current = commit_pick(s, role).map(|(_, value)| value);
+                let pick = |value: Option<String>, name: String, checked: bool| {
+                    let weak = weak.clone();
+                    MenuEntry::Item(Item::new(name).checked(checked).on_click(move |_, cx| {
+                        let value = value.clone();
+                        let _ = weak.update(cx, |s, cx| s.set_commit_pick(role, value, cx));
+                    }))
+                };
+                let mut out = vec![pick(None, "Agent's default".into(), current.is_none())];
+                if let Some(setting) = s.agent_settings.get(&s.settings.agent).and_then(|all| all.iter().find(|x| x.role == role)) {
+                    out.push(MenuEntry::Separator);
+                    out.extend(setting.choices.iter().map(|c| pick(Some(c.id.clone()), c.name.clone(), current.as_deref() == Some(c.id.as_str()))));
+                }
+                out
+            },
+            cx,
+        )
+    }
+
+    /// Have the commit writer use `value` for its `role` setting, or the
+    /// agent's default for `None`.
+    fn set_commit_pick(&mut self, role: Role, value: Option<String>, cx: &mut Context<Self>) {
+        let Some(agent) = self.settings.agents.get(self.settings.agent).map(|a| a.name.clone()) else { return };
+        let id = commit_setting_id(self, role);
+        let picks = self.settings.commit_picks.entry(agent.clone()).or_default();
+        // An effort not offered yet has no id to go by: any pick but the model's is it.
+        picks.retain(|(saved, _)| id.as_ref().map_or(saved == "model", |id| saved != id));
+        let Some(id) = id else {
+            let _ = self.settings.save();
+            return cx.notify();
+        };
+        if let Some(value) = value {
+            picks.push((id, value));
+        }
+        // The model goes first: which efforts there are can hang on it.
+        picks.sort_by_key(|(saved, _)| saved != "model");
+        if picks.is_empty() {
+            self.settings.commit_picks.remove(&agent);
+        }
+        let _ = self.settings.save();
+        cx.notify();
     }
 
     /// Where the commit message rules come from, and buttons to edit or change it.
@@ -1035,4 +1118,30 @@ impl Render for PreferencesWindow {
             .child(div().flex_1().min_h_0().child(body))
             .children(overlays)
     }
+}
+
+/// The setting id the default agent uses for `role`: the one it last offered,
+/// else the usual name for a model.
+fn commit_setting_id(s: &Workspace, role: Role) -> Option<String> {
+    let offered = s.agent_settings.get(&s.settings.agent).and_then(|all| all.iter().find(|x| x.role == role));
+    match (offered, role) {
+        (Some(setting), _) => Some(setting.id.clone()),
+        (None, Role::Model) => Some("model".into()),
+        (None, _) => None,
+    }
+}
+
+/// The commit writer's saved value for `role`, with the setting it's for when
+/// the agent has offered one.
+fn commit_pick(s: &Workspace, role: Role) -> Option<(Option<&Setting>, String)> {
+    let agent = s.settings.agents.get(s.settings.agent)?;
+    let saved = s.settings.commit_picks.get(&agent.name)?;
+    let setting = s.agent_settings.get(&s.settings.agent).and_then(|all| all.iter().find(|x| x.role == role));
+    let value = match setting {
+        Some(setting) => saved.iter().find(|(id, _)| *id == setting.id),
+        // Not offered yet: a model is the `model` pick, an effort any other.
+        None if role == Role::Model => saved.iter().find(|(id, _)| id == "model"),
+        None => saved.iter().find(|(id, _)| id != "model"),
+    }?;
+    Some((setting, value.1.clone()))
 }

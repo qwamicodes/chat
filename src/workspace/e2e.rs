@@ -3052,3 +3052,72 @@ fn working_threads_list_on_hover(cx: &mut TestAppContext) {
     assert!(!d.read(|s| s.working.open), "and then closes");
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Divide & commit: one line of an edit goes to a group by its number key,
+/// is committed alone, and the rest of the edit stays uncommitted on disk.
+#[gpui::test]
+fn divide_commits_one_line_and_keeps_the_rest(cx: &mut TestAppContext) {
+    use crate::git::divide::LineKey;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    sh(&project, &["git", "config", "user.name", "t"]);
+    sh(&project, &["git", "config", "user.email", "t@t"]);
+    sh(&project, &["git", "config", "commit.gpgsign", "false"]);
+    let mut d = boot(cx, &config);
+    d.wait("the Changes page reads the repository", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    d.act(|s, cx| s.open_divide(cx));
+    let root = project.clone();
+    d.wait("the changes are read", 10, |d| {
+        let root = root.clone();
+        d.read(move |s| matches!(s.divides.get(&root).and_then(|v| v.changes.as_ref()), Some(Ok(_))))
+    });
+    assert_eq!(d.active(), TabKind::Divide(project.clone()));
+
+    // A group, then the removed `unused` line picked and sent to it with "1".
+    let ws = d.ws.clone();
+    let (r1, r2) = (project.clone(), project.clone());
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_new_group(&r1, window, cx)));
+    let unused = LineKey { path: "src/main.rs".into(), sign: '-', text: "\tlet unused = util::twice(1);".into(), nth: 0 };
+    let picked = unused.clone();
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let state = s.divides.get_mut(&r2).unwrap();
+            state.selected = [picked].into_iter().collect();
+            let focus = state.focus.clone();
+            window.focus(&focus);
+            cx.notify();
+        })
+    });
+    d.settle();
+    // "1" moves it there (the new group took nothing, being made with none picked).
+    d.keys("1");
+    let root = project.clone();
+    let (keys, id) = d.read(move |s| {
+        let plan = &s.divides[&root].plan;
+        (plan.groups[0].keys.clone(), plan.groups[0].id)
+    });
+    assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec![unused], "the number key put the line in group 1");
+
+    // Its message, typed in the box, then Commit.
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_message.update(cx, |i, cx| i.set_value("refactor: drop the unused value", window, cx))));
+    d.settle();
+    let root = project.clone();
+    assert_eq!(d.read(move |s| s.divides[&root].plan.groups[0].message.clone()), "refactor: drop the unused value");
+    let root = project.clone();
+    d.act(move |s, cx| s.divide_commit(&root, vec![id], false, cx));
+    let p = project.clone();
+    d.wait("the group is committed", 15, move |_| {
+        std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&p).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "refactor: drop the unused value")
+    });
+    let show = |args: &[&str]| String::from_utf8(std::process::Command::new("git").args(args).current_dir(&project).output().unwrap().stdout).unwrap();
+    let committed = show(&["show", "HEAD:src/main.rs"]);
+    assert!(!committed.contains("unused") && !committed.contains("again"), "only the picked line went in:\n{committed}");
+    assert_eq!(std::fs::read_to_string(project.join("src/main.rs")).unwrap(), MAIN, "the working copy is untouched");
+    assert!(show(&["diff", "--", "src/main.rs"]).contains("+\tlet again"), "the rest is still uncommitted");
+    let root = project.clone();
+    d.wait("the committed group leaves the plan", 10, move |d| {
+        let root = root.clone();
+        d.read(move |s| s.divides[&root].plan.groups.is_empty())
+    });
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

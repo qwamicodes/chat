@@ -261,7 +261,7 @@ impl Workspace {
         let spec = self.settings.agents.get(self.settings.agent).cloned()?;
         let dir = self.current_thread().and_then(|t| self.thread_checkout(self.project, t)).unwrap_or_else(Settings::scratch);
         Some(cx.spawn(async move |this, cx| {
-            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, suggestions_prompt(&message)));
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, suggestions_prompt(&message), Vec::new()));
             let wait = cx.background_executor().timer(NAMING_WAIT);
             let names = match futures::future::select(reply, wait).await {
                 futures::future::Either::Left((Ok(reply), _)) => suggestions(&reply),

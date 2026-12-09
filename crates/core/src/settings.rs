@@ -177,6 +177,10 @@ pub struct Settings {
     /// AGENTS.md; without one, Chat's own `commit-instructions.md` if written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub commit_instructions: Option<PathBuf>,
+    /// The model and effort the commit message writer runs on, by agent name;
+    /// an agent missing here writes on its own defaults.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub commit_picks: BTreeMap<String, Picks>,
     /// Notes jotted in the thread list to prompt later, newest first, by
     /// project key (empty for Chats).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

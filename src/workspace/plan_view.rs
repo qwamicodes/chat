@@ -72,7 +72,7 @@ impl Workspace {
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
-                let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+                let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
                 let _ = this.update(cx, |s, cx| {
                     s.plan_explains.insert(
                         key,
