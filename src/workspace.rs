@@ -1989,9 +1989,9 @@ impl Workspace {
         {
             if self.branch_pending.is_none() {
                 let typed = self.composer.read(cx).content().clone();
-                // `%%`, or the chip's switch, sends it to a new worktree.
-                let worktree = branch_prompt::wants_worktree(typed.text.as_str()) || self.settings.branch_as_worktree;
-                self.send_on_new_branch(typed, title, shown, text, worktree, cx);
+                // `%%`, or the chip's switch, says where it goes.
+                let place = self.branch_place(typed.text.as_str());
+                self.send_on_new_branch(typed, title, shown, text, place, cx);
             }
             return;
         }
@@ -2045,6 +2045,7 @@ impl Workspace {
         }
         let id = thread.id;
         thread.submit(shown, text, steer);
+        self.retitle_for(id, &title, cx);
         self.sync_checkpoints(cx);
         self.quote_marks.retain(|m| m.thread != id);
         self.clear_composer = true;

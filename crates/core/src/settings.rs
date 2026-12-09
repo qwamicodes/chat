@@ -168,6 +168,11 @@ pub struct Settings {
     /// its own, rather than in the folder on show.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub branch_as_worktree: bool,
+    /// `%` messages make their branch in the folder on show but go to a new
+    /// thread there, leaving the thread they were typed in as it was.
+    /// `branch_as_worktree` wins when both are set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub branch_in_new_thread: bool,
     /// A file of rules the commit message writer follows, such as a shared
     /// AGENTS.md; without one, Chat's own `commit-instructions.md` if written.
     #[serde(skip_serializing_if = "Option::is_none")]

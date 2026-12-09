@@ -18,6 +18,17 @@ pub(super) fn wants_worktree(text: &str) -> bool {
     mark_range(text).is_some_and(|r| &text[r] == "%%")
 }
 
+/// Where a `%` message goes once its branch is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// The thread it was typed in, its checkout switched to the branch.
+    Here,
+    /// A new thread in the same checkout, switched to the branch.
+    Thread,
+    /// A new worktree, with a new thread there.
+    Worktree,
+}
+
 /// A message that runs on a new branch, without its `%`, a command used in
 /// it leading as the agent needs: `fix the login % /review` comes back as
 /// `/review fix the login`. `None` for a message with no `%` marking it.
@@ -189,6 +200,18 @@ fn base_note(base: &str, updated: &Result<git::Updated, String>) -> Option<Strin
 }
 
 impl Workspace {
+    /// Where the `%` message `typed` goes: `%%` asks for a worktree, else the
+    /// place last picked on the chip.
+    pub(super) fn branch_place(&self, typed: &str) -> Place {
+        if wants_worktree(typed) || self.settings.branch_as_worktree {
+            Place::Worktree
+        } else if self.settings.branch_in_new_thread {
+            Place::Thread
+        } else {
+            Place::Here
+        }
+    }
+
     /// Name the branch of a `%` message as it's typed: once typing pauses,
     /// the agent reads all of it and suggests a few names.
     pub(super) fn observe_branch_draft(&mut self, cx: &mut Context<Self>) {
@@ -261,7 +284,7 @@ impl Workspace {
     /// A `%` message sent: make its branch now and send it, so the agent
     /// starts at once, already on it. The agent's name is used if it's in;
     /// otherwise a quick one, with the agent's offered as renames when ready.
-    pub(super) fn send_on_new_branch(&mut self, draft: super::composer::Draft, title: String, shown: String, text: String, worktree: bool, cx: &mut Context<Self>) {
+    pub(super) fn send_on_new_branch(&mut self, draft: super::composer::Draft, title: String, shown: String, text: String, place: Place, cx: &mut Context<Self>) {
         let Some(t) = self.current_thread() else { return };
         let id = t.id;
         if t.is_active() {
@@ -294,7 +317,7 @@ impl Workspace {
         // first so the new branch starts from what the remote has.
         let base = self.branch_base_for(&dir);
         let job_base = base.clone();
-        let task = if worktree {
+        let task = if place == Place::Worktree {
             // In a worktree of its own, with a thread of its own there.
             let folder = self.current_project().path.clone();
             cx.spawn(async move |this, cx| {
@@ -308,6 +331,8 @@ impl Workspace {
                 let _ = this.update(cx, |s, cx| s.worktree_made(id, folder, made, note, cx));
             })
         } else {
+            // A new thread works in the same checkout as this one.
+            let to_new = (place == Place::Thread).then(|| dir.clone());
             cx.spawn(async move |this, cx| {
                 let (made, note) = cx
                     .background_executor()
@@ -316,7 +341,7 @@ impl Workspace {
                         (git::new_branch(&dir, &name, job_base.as_deref()), note)
                     })
                     .await;
-                let _ = this.update(cx, |s, cx| s.branch_made(id, made, note, cx));
+                let _ = this.update(cx, |s, cx| s.branch_made(id, made, note, to_new, cx));
             })
         };
         self.branch_pending = Some(Pending { thread: id, draft, title, shown, text, base, _task: task });
@@ -325,22 +350,27 @@ impl Workspace {
     }
 
     /// The branch for a `%` message is made, or couldn't be: send the
-    /// message on it, or give the text back to try again.
-    fn branch_made(&mut self, thread: usize, made: Result<String, String>, note: Option<String>, cx: &mut Context<Self>) {
+    /// message on it, in this thread or a new one in checkout `to_new`, or
+    /// give the text back to try again.
+    fn branch_made(&mut self, thread: usize, made: Result<String, String>, note: Option<String>, to_new: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(pending) = self.branch_pending.take().filter(|p| p.thread == thread) else { return };
         self.git_revision += 1;
         self.refresh_git(cx);
         match made {
             Ok(name) => {
+                // A new thread can't be had (its project closed): this one, then.
+                let target = to_new.and_then(|dir| self.start_beside(thread, &dir, cx)).unwrap_or(thread);
                 if let Some(rename) = self.branch_rename.as_mut().filter(|r| r.thread == thread) {
+                    rename.thread = target;
                     rename.branch = name.clone();
                 }
+                let sent = if target == thread { "Your message was sent on it." } else { "Your message was sent on it in a new thread." };
                 let detail = match note {
-                    Some(note) => format!("{note} Your message was sent on it."),
-                    None => "Your message was sent on it.".into(),
+                    Some(note) => format!("{note} {sent}"),
+                    None => sent.into(),
                 };
                 self.show_notice(super::toast::ToastKind::Success, format!("On new branch {name}"), Some(detail.into()), None, cx);
-                self.send_prompt(thread, pending.title, pending.shown, pending.text, cx);
+                self.send_prompt(target, pending.title, pending.shown, pending.text, cx);
             }
             Err(error) => {
                 self.branch_rename = None;
@@ -349,6 +379,23 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// Start a thread working in `dir`, the checkout of thread `beside`, in
+    /// its project, and show it. Its id; `None` if that project is gone.
+    fn start_beside(&mut self, beside: usize, dir: &Path, cx: &mut Context<Self>) -> Option<usize> {
+        let project = self.projects.iter().position(|p| p.threads.iter().any(|t| t.id == beside))?;
+        if project != self.project {
+            self.select_project(project, cx);
+        }
+        let folder = self.projects[project].path.clone()?;
+        if super::git_panel::same_dir(&folder, dir) {
+            self.start_thread(cx);
+        } else {
+            // This thread works in a worktree: the new one does too.
+            self.start_in_worktree(folder, dir.to_path_buf(), cx);
+        }
+        self.current_thread().map(|t| t.id).filter(|id| *id != beside)
     }
 
     /// The worktree for a `%%` message is made, or couldn't be: start a
@@ -494,11 +541,13 @@ impl Workspace {
                 Some((m, Naming::Asking(_))) if *m == message => (guess(&message), "The agent is naming it… send any time, it can be renamed", true),
                 _ => (guess(&message), "The agent names it once you pause typing", false),
             };
-            // Where it goes: this folder, or a new worktree with a thread of its own.
+            // Where it goes: this thread, a new thread in this folder, or a
+            // new worktree with a thread of its own.
             let typed = self.composer.read(cx).value().to_string();
             let forced = wants_worktree(&typed);
-            let worktree = forced || self.settings.branch_as_worktree;
-            let place = |id: &'static str, text: &'static str, on: bool| {
+            let current = self.branch_place(&typed);
+            let place = |id: &'static str, text: &'static str, to: Place| {
+                let on = current == to;
                 div()
                     .id(id)
                     .px(px(6.))
@@ -507,8 +556,9 @@ impl Workspace {
                     .when(on, |s| s.bg(rgb(colors.blue)).text_color(rgb(colors.primary_text)))
                     .when(!on, |s| s.text_color(rgb(colors.muted)))
                     .when(!forced && !on, |s| {
-                        s.cursor_pointer().hover(|s| s.bg(rgb(colors.hover))).on_click(cx.listener(|s, _, _, cx| {
-                            s.settings.branch_as_worktree = !s.settings.branch_as_worktree;
+                        s.cursor_pointer().hover(|s| s.bg(rgb(colors.hover))).on_click(cx.listener(move |s, _, _, cx| {
+                            s.settings.branch_as_worktree = to == Place::Worktree;
+                            s.settings.branch_in_new_thread = to == Place::Thread;
                             let _ = s.settings.save();
                             cx.notify();
                         }))
@@ -522,8 +572,9 @@ impl Workspace {
                 .rounded(px(5.))
                 .border_1()
                 .border_color(rgb(colors.border))
-                .child(place("branch-here", "This folder", !worktree))
-                .child(place("branch-worktree", "New worktree", worktree))
+                .child(place("branch-here", "This thread", Place::Here))
+                .child(place("branch-thread", "New thread", Place::Thread))
+                .child(place("branch-worktree", "New worktree", Place::Worktree))
                 .id("branch-place")
                 .when(forced, |s| s.tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("%% asks for a new worktree").build(w, cx)))
                 .into_any_element();
