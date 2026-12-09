@@ -3121,3 +3121,67 @@ fn divide_commits_one_line_and_keeps_the_rest(cx: &mut TestAppContext) {
     });
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
+
+/// Divide & commit: ⇧-click picks a run of groups, and "Commit N selected"
+/// commits just those, in order, as separate commits that undo together.
+#[gpui::test]
+fn divide_commits_groups_picked_with_shift(cx: &mut TestAppContext) {
+    use crate::git::divide::LineKey;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    for args in [["config", "user.name", "t"], ["config", "user.email", "t@t"], ["config", "commit.gpgsign", "false"]] {
+        sh(&project, &["git", args[0], args[1], args[2]]);
+    }
+    let mut d = boot(cx, &config);
+    d.wait("the Changes page reads the repository", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    d.act(|s, cx| s.open_divide(cx));
+    let root = project.clone();
+    d.wait("the changes are read", 10, |d| {
+        let root = root.clone();
+        d.read(move |s| matches!(s.divides.get(&root).and_then(|v| v.changes.as_ref()), Some(Ok(_))))
+    });
+    // Three groups: the `unused` removal, the rest of the edit, and an empty third.
+    let root = project.clone();
+    d.act(move |s, cx| {
+        let state = s.divides.get_mut(&root).unwrap();
+        let Some(Ok(changes)) = state.changes.clone() else { panic!("read") };
+        let unused = LineKey { path: "src/main.rs".into(), sign: '-', text: "\tlet unused = util::twice(1);".into(), nth: 0 };
+        let rest: Vec<LineKey> = changes.keys().filter(|k| **k != unused).cloned().collect();
+        let (a, b, c) = (state.plan.add_group("refactor: drop unused"), state.plan.add_group("feat: print again"), state.plan.add_group("chore: later"));
+        state.plan.assign([&unused], Some(a));
+        state.plan.assign(&rest, Some(b));
+        let _ = c;
+        cx.notify();
+    });
+    let ws = d.ws.clone();
+    let (r1, r2) = (project.clone(), project.clone());
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_click_group(&r1, 0, Modifiers::none(), false, window, cx)));
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_click_group(&r2, 1, Modifiers::shift(), false, window, cx)));
+    let root = project.clone();
+    let picked = d.read(move |s| {
+        let state = &s.divides[&root];
+        state.plan.groups.iter().filter(|g| state.picked.contains(&g.id)).map(|g| g.message.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(picked, ["refactor: drop unused", "feat: print again"], "⇧-click picked the first two");
+    let root = project.clone();
+    d.act(move |s, cx| {
+        let state = &s.divides[&root];
+        let ids: Vec<u64> = state.plan.groups.iter().filter(|g| state.picked.contains(&g.id)).map(|g| g.id).collect();
+        s.divide_commit(&root, ids, true, cx);
+    });
+    let p = project.clone();
+    d.wait("both are committed", 15, move |_| {
+        std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&p).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "feat: print again")
+    });
+    let log = String::from_utf8(std::process::Command::new("git").args(["log", "--format=%s"]).current_dir(&project).output().unwrap().stdout).unwrap();
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["feat: print again", "refactor: drop unused", "init"], "two commits, in order");
+    let root = project.clone();
+    d.wait("the plan keeps only the third group, with an undo point", 10, move |d| {
+        let root = root.clone();
+        d.read(move |s| {
+            let state = &s.divides[&root];
+            state.plan.groups.len() == 1 && state.picked.is_empty() && state.plan.undo.as_ref().is_some_and(|u| u.count == 2)
+        })
+    });
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}

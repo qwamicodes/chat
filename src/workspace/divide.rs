@@ -29,6 +29,10 @@ pub(super) struct Divide {
     anchor: Option<usize>,
     /// The group shown alone and whose message is being edited, by id.
     pub open: Option<u64>,
+    /// Groups picked to commit together (⇧/⌘-click), by id.
+    pub picked: BTreeSet<u64>,
+    /// The group a ⇧-click picks from, by place.
+    group_anchor: Option<usize>,
     suggesting: Option<Task<()>>,
     writing: HashMap<u64, Task<()>>,
     committing: bool,
@@ -212,6 +216,8 @@ impl Workspace {
                     selected: BTreeSet::new(),
                     anchor: None,
                     open: None,
+                    picked: BTreeSet::new(),
+                    group_anchor: None,
                     suggesting: None,
                     writing: HashMap::new(),
                     committing: false,
@@ -427,6 +433,31 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A click on the group at place `at`: open it (or close it, when it's
+    /// open), or with ⇧ pick every group from the last one clicked to it, or
+    /// with ⌘ add it to the picked ones or take it out, to commit them together.
+    pub(super) fn divide_click_group(&mut self, root: &Path, at: usize, modifiers: Modifiers, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        let Some(id) = state.plan.groups.get(at).map(|g| g.id) else { return };
+        if modifiers.shift || modifiers.platform {
+            if modifiers.shift {
+                let from = state.group_anchor.filter(|a| *a < state.plan.groups.len()).unwrap_or(at);
+                let (a, b) = (from.min(at), from.max(at));
+                state.picked = state.plan.groups[a..=b].iter().map(|g| g.id).collect();
+            } else if !state.picked.remove(&id) {
+                state.picked.insert(id);
+            }
+            if !modifiers.shift {
+                state.group_anchor = Some(at);
+            }
+            cx.notify();
+            return;
+        }
+        state.picked.clear();
+        state.group_anchor = Some(at);
+        self.divide_open_group(root, if open { None } else { Some(id) }, window, cx);
+    }
+
     /// Commit groups `ids`, top to bottom. With `all`, an undo point is kept
     /// so they can be taken back together.
     pub(super) fn divide_commit(&mut self, root: &Path, ids: Vec<u64>, all: bool, cx: &mut Context<Self>) {
@@ -475,6 +506,8 @@ impl Workspace {
                 state.committing = false;
                 let committed: HashSet<u64> = done.iter().map(|(id, _)| *id).collect();
                 state.plan.groups.retain(|g| !committed.contains(&g.id));
+                state.picked.retain(|id| !committed.contains(id));
+                state.group_anchor = None;
                 if let (Some((before, index)), Some((_, last))) = (undo, done.last())
                     && done.len() > 1
                 {
@@ -773,6 +806,7 @@ impl Workspace {
             let (lines, files) = counts[i];
             let id = group.id;
             let open = state.open == Some(id);
+            let picked = state.picked.contains(&id);
             let subject = group.message.lines().next().unwrap_or_default().to_string();
             let writing = state.writing.contains_key(&id);
             let (or, cr, ur, dr, xr) = (r(root), r(root), r(root), r(root), r(root));
@@ -784,10 +818,11 @@ impl Workspace {
                     .p_2()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(rgb(if open { group_color(colors, id) } else { colors.border }))
+                    .border_color(rgb(if open || picked { group_color(colors, id) } else { colors.border }))
                     .when(open, |s| s.bg(rgb(tint(colors, group_color(colors, id), 0.08))))
+                    .when(picked, |s| s.bg(rgb(colors.selected)))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |s, _, window, cx| s.divide_open_group(&or, if open { None } else { Some(id) }, window, cx)))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, window, cx| s.divide_click_group(&or, i, e.modifiers(), open, window, cx)))
                     .child(
                         row()
                             .gap_2()
@@ -883,13 +918,43 @@ impl Workspace {
                 .child(label(colors, format!("{loose} line{} in no commit", if loose == 1 { "" } else { "s" }))),
         );
         let ids: Vec<u64> = state.plan.groups.iter().filter(|g| !g.keys.is_empty()).map(|g| g.id).collect();
+        let picked_any = state.picked.iter().any(|id| ids.contains(id));
+        // Groups picked with ⇧/⌘-click, in commit order.
+        let picked: Vec<u64> = state.plan.groups.iter().filter(|g| state.picked.contains(&g.id) && !g.keys.is_empty()).map(|g| g.id).collect();
+        if !picked.is_empty() {
+            let (pr, clr) = (r(root), r(root));
+            let n = picked.len();
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .child(
+                        Button::new("divide-commit-picked")
+                            .small()
+                            .primary()
+                            .flex_1()
+                            .loading(state.committing)
+                            .label(format!("Commit {n} selected"))
+                            .disabled(busy)
+                            .tooltip("Commit the picked groups, top to bottom, each as its own commit")
+                            .on_click(cx.listener(move |s, _, _, cx| s.divide_commit(&pr, picked.clone(), true, cx))),
+                    )
+                    .child(Button::new("divide-unpick").small().ghost().label("Clear").on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(state) = s.divides.get_mut(&clr) {
+                            state.picked.clear();
+                            state.group_anchor = None;
+                        }
+                        cx.notify();
+                    }))),
+            );
+        }
         let ar = r(root);
         panel = panel.child(
             Button::new("divide-commit-all")
                 .small()
-                .primary()
+                .when(picked_any, |b| b.ghost())
+                .when(!picked_any, |b| b.primary())
                 .w_full()
-                .loading(state.committing)
+                .loading(state.committing && !picked_any)
                 .label(if ids.len() > 1 { format!("Commit all {}", ids.len()) } else { "Commit all".to_string() })
                 .disabled(busy || ids.is_empty())
                 .tooltip(if self.agent_working_in(root) { "An agent is working in this folder" } else { "Commit every group, top to bottom" })
@@ -927,7 +992,7 @@ impl Workspace {
                 .text_size(px(crate::theme::scaled_ui(11.5)))
                 .text_color(rgb(colors.quiet))
                 .line_height(relative(1.45))
-                .child("Click lines (⇧ for a range, ⌘ to add), then press a group's number, N for a new group or 0 for none. Click a group to see only its lines."),
+                .child("Click lines (⇧ for a range, ⌘ to add), then press a group's number, N for a new group or 0 for none. Click a group to see only its lines; ⇧ or ⌘-click groups to commit several together."),
         )
     }
 
