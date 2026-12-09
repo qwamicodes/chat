@@ -603,6 +603,34 @@ impl Plan {
         dropped
     }
 
+    /// Replace group `id` with `parts`, in its place. Parts only take keys
+    /// the group had; whatever none of them took goes to the first part.
+    /// Empty parts are dropped. Returns the new groups' ids.
+    pub fn split_group(&mut self, id: u64, parts: Vec<(String, Vec<LineKey>)>) -> Vec<u64> {
+        let Some(at) = self.groups.iter().position(|g| g.id == id) else { return Vec::new() };
+        let mut left = self.groups[at].keys.clone();
+        let mut made: Vec<Group> = Vec::new();
+        for (message, keys) in parts {
+            let keys: std::collections::BTreeSet<LineKey> = keys.into_iter().filter(|k| left.remove(k)).collect();
+            made.push(Group { id: 0, message, keys });
+        }
+        if let Some(first) = made.first_mut() {
+            first.keys.extend(std::mem::take(&mut left));
+        }
+        made.retain(|g| !g.keys.is_empty());
+        if made.is_empty() {
+            return Vec::new();
+        }
+        self.next_id = self.next_id.max(self.groups.iter().map(|g| g.id + 1).max().unwrap_or(0));
+        for group in &mut made {
+            group.id = self.next_id;
+            self.next_id += 1;
+        }
+        let ids = made.iter().map(|g| g.id).collect();
+        self.groups.splice(at..=at, made);
+        ids
+    }
+
     /// Move group `from` to place `to`.
     pub fn move_group(&mut self, from: usize, to: usize) {
         if from < self.groups.len() && to < self.groups.len() {
@@ -727,5 +755,32 @@ mod tests {
         plan.move_group(1, 0);
         assert_eq!(plan.groups[0].message, "feat: ten");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_big_group_breaks_down_in_place() {
+        let mut plan = Plan::default();
+        let (a, b, c) = (plan.add_group("feat: a"), plan.add_group("feat: big"), plan.add_group("feat: c"));
+        let ks: Vec<LineKey> = (0..4).map(|n| key("x.rs", '+', &format!("l{n}"))).collect();
+        let other = key("y.rs", '+', "elsewhere");
+        plan.assign(&ks, Some(b));
+        plan.assign([&other], Some(a));
+        let big = plan.groups[b].id;
+        // The agent forgets l3 and tries to take a line from another group.
+        let ids = plan.split_group(
+            big,
+            vec![
+                ("feat(x): first".into(), vec![ks[0].clone(), ks[1].clone(), other.clone()]),
+                ("feat(x): second".into(), vec![ks[2].clone()]),
+                ("feat(x): empty".into(), vec![]),
+            ],
+        );
+        assert_eq!(ids.len(), 2);
+        let messages: Vec<&str> = plan.groups.iter().map(|g| g.message.as_str()).collect();
+        assert_eq!(messages, ["feat: a", "feat(x): first", "feat(x): second", "feat: c"]);
+        assert_eq!(plan.groups[1].keys.len(), 3, "l0, l1 and the forgotten l3");
+        assert!(plan.groups[0].keys.contains(&other), "other groups keep their lines");
+        assert!(!ids.contains(&big));
+        let _ = c;
     }
 }

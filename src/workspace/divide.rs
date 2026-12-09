@@ -35,6 +35,7 @@ pub(super) struct Divide {
     group_anchor: Option<usize>,
     suggesting: Option<Task<()>>,
     writing: HashMap<u64, Task<()>>,
+    breaking: HashMap<u64, Task<()>>,
     committing: bool,
     pub focus: FocusHandle,
     list: UniformListScrollHandle,
@@ -83,15 +84,20 @@ fn tint(colors: Palette, color: u32, amount: f32) -> u32 {
 /// What the agent reads of the changes: every changed line, numbered, by
 /// file; generated files only by name. With too many lines, files are listed
 /// whole, with a few lines each to say what they are about.
-fn digest(changes: &Changes) -> (String, Vec<Vec<LineKey>>, bool) {
-    let total: usize = changes.files.iter().filter(|f| !generated(&f.path)).map(|f| f.rows.iter().filter(|r| r.key().is_some()).count()).sum();
+/// The changes numbered for the agent; with `only`, just those lines.
+fn digest(changes: &Changes, only: Option<&BTreeSet<LineKey>>) -> (String, Vec<Vec<LineKey>>, bool) {
+    let wanted = |k: &LineKey| only.is_none_or(|o| o.contains(k));
+    let total: usize = changes.files.iter().filter(|f| !generated(&f.path)).map(|f| f.rows.iter().filter_map(|r| r.key()).filter(|k| wanted(k)).count()).sum();
     let by_file = total > SPLIT_LIMIT;
     let mut text = String::new();
     // What each number stands for: one line, or a whole file.
     let mut numbered: Vec<Vec<LineKey>> = Vec::new();
     for file in &changes.files {
         let name = file.path.to_string_lossy();
-        let keys: Vec<LineKey> = file.keys().cloned().collect();
+        let keys: Vec<LineKey> = file.keys().filter(|k| wanted(k)).cloned().collect();
+        if keys.is_empty() {
+            continue;
+        }
         if by_file || file.whole.is_some() || generated(&file.path) {
             numbered.push(keys);
             let what = match &file.kind {
@@ -103,7 +109,7 @@ fn digest(changes: &Changes) -> (String, Vec<Vec<LineKey>>, bool) {
             };
             text += &format!("[{}] {name} (whole file, {what})\n", numbered.len());
             if by_file && !generated(&file.path) {
-                for row in file.rows.iter().filter(|r| r.key().is_some()).take(6) {
+                for row in file.rows.iter().filter(|r| r.key().is_some_and(|k| wanted(k))).take(6) {
                     if let Some(key) = row.key() {
                         text += &format!("      {}{}\n", key.sign, key.text.chars().take(120).collect::<String>());
                     }
@@ -115,6 +121,7 @@ fn digest(changes: &Changes) -> (String, Vec<Vec<LineKey>>, bool) {
         for row in &file.rows {
             match row {
                 Row::Context { text: t, .. } => text += &format!("      {}\n", t.chars().take(160).collect::<String>()),
+                Row::Removed { key, .. } | Row::Added { key, .. } if !wanted(key) => {}
                 Row::Removed { key, .. } | Row::Added { key, .. } => {
                     numbered.push(vec![key.clone()]);
                     text += &format!("[{}] {}{}\n", numbered.len(), key.sign, key.text.chars().take(160).collect::<String>());
@@ -135,6 +142,23 @@ fn suggest_prompt(digest: &str, rules: Option<&str>, by_file: bool) -> String {
         "Split these uncommitted changes into separate, focused commits, so each can be reverted without touching the others. \
 {unit} Put every numbered item in exactly one group. Keep a line removed and the line that replaced it together. \
 Order the groups so nothing depends on a later one: a group that uses what another adds comes after it. \
+{rules}\n\nAnswer from the changes alone; don't run tools or read files. Reply with JSON only, no code fences, shaped like \
+{{\"groups\":[{{\"message\":\"feat: ...\",\"items\":[1,2,\"5-9\"]}}]}}.\n\n<changes>\n{digest}</changes>"
+    )
+}
+
+fn break_down_prompt(digest: &str, message: &str, rules: Option<&str>, by_file: bool) -> String {
+    let rules = match rules {
+        Some(rules) => format!("Write each message following these rules exactly (ignore anything they say about staging or replies):\n<rules>\n{rules}\n</rules>"),
+        None => "Write each message in Conventional Commits form: `type(scope): summary`, imperative, lowercase, no period, at most 72 characters.".into(),
+    };
+    let unit = if by_file { "Each numbered item is a whole file." } else { "Each numbered item is one changed line (+ added, - removed) or a whole file." };
+    let was = if message.trim().is_empty() { String::new() } else { format!("It was going to be one commit: \"{}\". ", message.lines().next().unwrap_or_default()) };
+    format!(
+        "These changes are one commit's worth that is too big to review or revert comfortably. {was}\
+Break them into at least two smaller commits along natural lines: by module, package, directory or area of the code, \
+keeping a change and what it needs together. {unit} Put every numbered item in exactly one group. \
+Keep a line removed and the line that replaced it together. Order the groups so nothing depends on a later one. \
 {rules}\n\nAnswer from the changes alone; don't run tools or read files. Reply with JSON only, no code fences, shaped like \
 {{\"groups\":[{{\"message\":\"feat: ...\",\"items\":[1,2,\"5-9\"]}}]}}.\n\n<changes>\n{digest}</changes>"
     )
@@ -220,6 +244,7 @@ impl Workspace {
                     group_anchor: None,
                     suggesting: None,
                     writing: HashMap::new(),
+                    breaking: HashMap::new(),
                     committing: false,
                     focus: cx.focus_handle(),
                     list: UniformListScrollHandle::new(),
@@ -352,7 +377,7 @@ impl Workspace {
         let rules = self.settings.commit_instructions_text();
         let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
         let task = cx.spawn_in(window, async move |this, cx| {
-            let (text, numbered, by_file) = digest(&changes);
+            let (text, numbered, by_file) = digest(&changes, None);
             let prompt = suggest_prompt(&text, rules.as_deref(), by_file);
             let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
             let _ = this.update_in(cx, |s, window, cx| {
@@ -384,6 +409,64 @@ impl Workspace {
         });
         if let Some(state) = self.divides.get_mut(&key) {
             state.suggesting = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// Have the agent split group `id` into smaller groups, in its place.
+    fn divide_break_down(&mut self, root: &Path, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        if state.breaking.remove(&id).is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(Ok(changes)) = state.changes.clone() else { return };
+        let Some(group) = state.plan.groups.iter().find(|g| g.id == id) else { return };
+        let (keys, message) = (group.keys.clone(), group.message.clone());
+        let Some(spec) = self.settings.agents.get(self.settings.agent).cloned() else { return };
+        let rules = self.settings.commit_instructions_text();
+        let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (text, numbered, by_file) = digest(&changes, Some(&keys));
+            let prompt = break_down_prompt(&text, &message, rules.as_deref(), by_file);
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                let Some(state) = s.divides.get_mut(&root) else { return };
+                if state.breaking.remove(&id).is_none() {
+                    return;
+                }
+                let groups = reply.as_deref().ok().and_then(read_groups);
+                let Some(groups) = groups.filter(|g| g.len() > 1) else {
+                    let why = match reply {
+                        Err(why) => why,
+                        Ok(_) => "The agent didn't find a way to split it.".into(),
+                    };
+                    s.show_toast("Couldn't break the group down", Some(why.into()), None, cx);
+                    cx.notify();
+                    return;
+                };
+                let parts = groups
+                    .into_iter()
+                    .map(|(message, items)| (message, items.iter().filter_map(|n| numbered.get(n.wrapping_sub(1))).flatten().cloned().collect()))
+                    .collect();
+                let made = state.plan.split_group(id, parts);
+                if made.len() < 2 {
+                    s.show_toast("Couldn't break the group down", Some("The agent put everything back in one group.".into()), None, cx);
+                    s.divide_changed(&root, cx);
+                    return;
+                }
+                state.picked.remove(&id);
+                state.selected.clear();
+                let open = state.open == Some(id);
+                s.show_notice(super::toast::ToastKind::Success, format!("Split into {} commits", made.len()), None, None, cx);
+                if open {
+                    s.divide_open_group(&root, made.first().copied(), window, cx);
+                }
+                s.divide_changed(&root, cx);
+            });
+        });
+        if let Some(state) = self.divides.get_mut(&key) {
+            state.breaking.insert(id, task);
         }
         cx.notify();
     }
@@ -809,7 +892,8 @@ impl Workspace {
             let picked = state.picked.contains(&id);
             let subject = group.message.lines().next().unwrap_or_default().to_string();
             let writing = state.writing.contains_key(&id);
-            let (or, cr, ur, dr, xr) = (r(root), r(root), r(root), r(root), r(root));
+            let breaking = state.breaking.contains_key(&id);
+            let (or, cr, ur, dr, xr, br) = (r(root), r(root), r(root), r(root), r(root), r(root));
             let count = state.plan.groups.len();
             panel = panel.child(
                 col()
@@ -845,7 +929,17 @@ impl Workspace {
                                     .min_w_0()
                                     .truncate()
                                     .when(subject.is_empty(), |s| s.text_color(rgb(colors.quiet)))
-                                    .child(if writing { "Writing the message…".to_string() } else if subject.is_empty() { "No message yet".to_string() } else { subject }),
+                                    .child(if breaking { "Breaking down…".to_string() } else if writing { "Writing the message…".to_string() } else if subject.is_empty() { "No message yet".to_string() } else { subject }),
+                            )
+                            .child(
+                                Button::new(("divide-break", id))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Bot)
+                                    .loading(breaking)
+                                    .disabled(lines < 2 || busy)
+                                    .tooltip(if breaking { "Breaking down… click to stop" } else { "Break down: have the agent split this into smaller commits, by module or area" })
+                                    .on_click(cx.listener(move |s, _, window, cx| s.divide_break_down(&br, id, window, cx))),
                             )
                             .child(
                                 Button::new(("divide-up", id))
