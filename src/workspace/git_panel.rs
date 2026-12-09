@@ -201,7 +201,7 @@ fn operation_name(operation: &Operation) -> &'static str {
 
 /// What the agent is asked when the user has rules of their own: those rules,
 /// instead of the built-in conventions, around the changes.
-fn commit_prompt_with(rules: &str, changes: &str) -> String {
+pub(super) fn commit_prompt_with(rules: &str, changes: &str) -> String {
     format!(
         "Write a git commit message for the changes below, following these rules exactly. Where they speak of staging, \
 splitting, warnings or other replies, ignore that: this is only about the message itself.\n\n<rules>\n{rules}\n</rules>\n\n\
@@ -211,7 +211,7 @@ no quotes, no code fences.\n\n<changes>\n{changes}\n</changes>"
 }
 
 /// What the agent is asked, around the changes.
-fn commit_prompt(changes: &str) -> String {
+pub(super) fn commit_prompt(changes: &str) -> String {
     format!(
         "Write a git commit message for the changes below, following Conventional Commits: \
 a `type(scope): summary` subject line (types such as feat, fix, refactor, perf, docs, test, build, ci, chore, style), \
@@ -223,7 +223,7 @@ no quotes, no code fences.\n\n<changes>\n{changes}\n</changes>"
 }
 
 /// The reply without fences or a preamble an agent may add anyway.
-fn tidy_commit_message(reply: &str) -> Option<String> {
+pub(super) fn tidy_commit_message(reply: &str) -> Option<String> {
     let mut text = reply.trim();
     if let Some(inner) = text.strip_prefix("```") {
         // Past the fence's language tag, up to the closing fence.
@@ -598,6 +598,8 @@ impl Workspace {
                 // Commits and edits move open files' marks and blame, and history.
                 s.diff_blame.borrow_mut().clear();
                 s.refresh_histories(cx);
+                // And what Divide & commit shows.
+                s.reread_divides(cx);
                 for path in s.files.keys().cloned().collect::<Vec<_>>() {
                     s.load_file_git(path, cx);
                 }
@@ -1248,6 +1250,19 @@ impl Workspace {
                     .disabled(!can_stash || !staged)
                     .on_click(run(Operation::Stash { staged_only: true })),
             ));
+            entries.push(crate::menu::Entry::Separator);
+            entries.push(crate::menu::Entry::Item(
+                crate::menu::Item::new("Divide & commit…")
+                    .icon(Glyph::Branch)
+                    .description("Split the changes into several commits, down to single lines")
+                    .disabled(!changed || conflicted)
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            let _ = weak.update(cx, |s, cx| s.open_divide(cx));
+                        }
+                    }),
+            ));
             if let Some(latest) = snapshot.stashes.first() {
                 let what = if latest.message.is_empty() { "Stashed changes".to_string() } else { latest.message.clone() };
                 entries.push(crate::menu::Entry::Item(
@@ -1605,6 +1620,29 @@ impl Workspace {
         }, cx)
         .flex_shrink()
         .min_w_0()
+    }
+
+    /// Opens Divide & commit, to split the changes into several commits.
+    fn divide_button(&self, colors: Palette, enabled: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        row()
+            .id("divide-button")
+            .debug_selector(|| "divide-button".into())
+            .size(px(22.))
+            .flex_shrink_0()
+            .justify_center()
+            .rounded(px(5.))
+            .text_color(rgb(colors.muted))
+            .child(icon(IconName::Scissors).size(px(13.)))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(if enabled { "Divide & commit: split the changes into several commits" } else { "Nothing to divide" }).build(window, cx)
+            })
+            .map(|s| {
+                if enabled {
+                    s.cursor_pointer().hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text))).on_click(cx.listener(|s, _, _, cx| s.open_divide(cx)))
+                } else {
+                    s.opacity(0.5)
+                }
+            })
     }
 
     /// Puts changes aside: all of them, untracked files included, or only what is staged.
@@ -2557,6 +2595,7 @@ impl Workspace {
                 s.child(label(colors, format!("{} change{}", visible.len(), if visible.len() == 1 { "" } else { "s" })).flex_shrink_0())
                     .child(stat(colors, adds, dels).flex_shrink_0())
             })
+            .child(self.divide_button(colors, !visible.is_empty() && !conflicted, cx))
             .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx));
         page.child(summary).child(commit_box).children(footer)
     }

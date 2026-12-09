@@ -49,6 +49,7 @@ mod plan_view;
 mod prs;
 mod notes;
 mod titles;
+mod divide;
 mod transcript;
 mod usage;
 mod working;
@@ -147,6 +148,8 @@ pub enum TabKind {
     Browser(usize),
     /// A repository's commit graph, by its root.
     Commits(PathBuf),
+    /// Divide & commit: a checkout's uncommitted changes split into commits, by its root.
+    Divide(PathBuf),
     /// What one agent turn changed: the checkout's root, the turn's start and
     /// end checkpoints, and one file's path in the checkout, or every file.
     TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
@@ -475,6 +478,11 @@ pub struct Workspace {
     /// The branch `%` messages start theirs from, when picked; otherwise the
     /// one checked out.
     branch_base: Option<String>,
+    /// Checkouts being divided into commits, by root (see `divide`).
+    divides: HashMap<PathBuf, divide::Divide>,
+    /// The message of the Divide & commit group being edited, and which one.
+    divide_message: Entity<InputState>,
+    divide_editing: Option<(PathBuf, u64)>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
@@ -700,6 +708,13 @@ impl Workspace {
             }
         })
         .detach();
+        let divide_message = cx.new(|cx| InputState::new(window, cx).auto_grow(3, 10).placeholder("type(scope): what this commit does"));
+        cx.subscribe(&divide_message, |s, _, e: &gpui_component::input::InputEvent, cx| {
+            if let gpui_component::input::InputEvent::Change = e {
+                s.divide_message_changed(cx);
+            }
+        })
+        .detach();
         let settings = Settings::load();
         let commit_message = git_panel::commit_input(settings.commit_box_height.is_some(), window, cx);
         let commit_input_fixed = settings.commit_box_height.is_some();
@@ -844,6 +859,9 @@ impl Workspace {
             turn_revert_armed: None,
             branch_pending: None,
             branch_base: None,
+            divides: HashMap::new(),
+            divide_message,
+            divide_editing: None,
             branch_naming: None,
             branch_rename: None,
             steer_override: None,

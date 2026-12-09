@@ -1,0 +1,1059 @@
+//! Divide & commit: a tab that splits every uncommitted change in a checkout
+//! into groups, down to single lines, each committed on its own. The agent
+//! can propose the groups and write their messages; lines move between
+//! groups by selecting them and pressing a group's number. See
+//! `git::divide` for how a commit is made from picked lines.
+use super::ui::*;
+use super::*;
+use crate::git::divide::{self as core, Changes, FileKind, LineKey, Plan, Row};
+use gpui::{KeyDownEvent, ListSizingBehavior, UniformListScrollHandle, uniform_list};
+use gpui_component::{
+    Disableable, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::Input,
+};
+use std::collections::BTreeSet;
+
+/// A folder being divided.
+pub(super) struct Divide {
+    /// The changes as last read, or why they couldn't be.
+    pub changes: Option<Result<Rc<Changes>, String>>,
+    reading: Option<Task<()>>,
+    /// Read again once the current read is done.
+    reread: bool,
+    pub plan: Plan,
+    /// Lines that left their groups because they changed, for the banner.
+    dropped: usize,
+    pub selected: BTreeSet<LineKey>,
+    /// The row a shift-click selects from, in the list as shown.
+    anchor: Option<usize>,
+    /// The group shown alone and whose message is being edited, by id.
+    pub open: Option<u64>,
+    suggesting: Option<Task<()>>,
+    writing: HashMap<u64, Task<()>>,
+    committing: bool,
+    pub focus: FocusHandle,
+    list: UniformListScrollHandle,
+}
+
+/// One row of the tab's diff list.
+#[derive(Clone, Copy)]
+enum Item {
+    File(usize),
+    /// A hunk's header: file, hunk.
+    Hunk(usize, usize),
+    /// A row of a file: file, row.
+    Line(usize, usize),
+    /// A file taken whole.
+    Whole(usize),
+}
+
+/// Lines in more than this many, the agent groups whole files instead.
+const SPLIT_LIMIT: usize = 1500;
+
+/// Files the agent is told only the name and size of.
+fn generated(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let locks = ["cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock", "gemfile.lock", "poetry.lock", "composer.lock", "go.sum", "podfile.lock"];
+    locks.contains(&name.as_str())
+        || name.ends_with(".min.js")
+        || name.ends_with(".min.css")
+        || name.ends_with(".map")
+        || path.components().any(|c| matches!(c.as_os_str().to_str(), Some("dist" | "build" | "target" | "node_modules" | ".next" | "out")))
+}
+
+/// A group's colour, by its id.
+fn group_color(colors: Palette, id: u64) -> u32 {
+    colors.lanes[id as usize % colors.lanes.len()]
+}
+
+/// A colour faded into the background, for a line's tint.
+fn tint(colors: Palette, color: u32, amount: f32) -> u32 {
+    let mix = |a: u32, b: u32, shift: u32| {
+        let (a, b) = (((a >> shift) & 0xff) as f32, ((b >> shift) & 0xff) as f32);
+        ((a + (b - a) * amount).round() as u32) << shift
+    };
+    mix(colors.background, color, 16) | mix(colors.background, color, 8) | mix(colors.background, color, 0)
+}
+
+/// What the agent reads of the changes: every changed line, numbered, by
+/// file; generated files only by name. With too many lines, files are listed
+/// whole, with a few lines each to say what they are about.
+fn digest(changes: &Changes) -> (String, Vec<Vec<LineKey>>, bool) {
+    let total: usize = changes.files.iter().filter(|f| !generated(&f.path)).map(|f| f.rows.iter().filter(|r| r.key().is_some()).count()).sum();
+    let by_file = total > SPLIT_LIMIT;
+    let mut text = String::new();
+    // What each number stands for: one line, or a whole file.
+    let mut numbered: Vec<Vec<LineKey>> = Vec::new();
+    for file in &changes.files {
+        let name = file.path.to_string_lossy();
+        let keys: Vec<LineKey> = file.keys().cloned().collect();
+        if by_file || file.whole.is_some() || generated(&file.path) {
+            numbered.push(keys);
+            let what = match &file.kind {
+                FileKind::Deleted => "deleted".to_string(),
+                FileKind::Renamed(from) => format!("renamed from {}", from.display()),
+                FileKind::Binary => "binary".to_string(),
+                _ if generated(&file.path) => format!("generated, +{} -{}", file.adds, file.dels),
+                _ => format!("+{} -{}", file.adds, file.dels),
+            };
+            text += &format!("[{}] {name} (whole file, {what})\n", numbered.len());
+            if by_file && !generated(&file.path) {
+                for row in file.rows.iter().filter(|r| r.key().is_some()).take(6) {
+                    if let Some(key) = row.key() {
+                        text += &format!("      {}{}\n", key.sign, key.text.chars().take(120).collect::<String>());
+                    }
+                }
+            }
+            continue;
+        }
+        text += &format!("--- {name}\n");
+        for row in &file.rows {
+            match row {
+                Row::Context { text: t, .. } => text += &format!("      {}\n", t.chars().take(160).collect::<String>()),
+                Row::Removed { key, .. } | Row::Added { key, .. } => {
+                    numbered.push(vec![key.clone()]);
+                    text += &format!("[{}] {}{}\n", numbered.len(), key.sign, key.text.chars().take(160).collect::<String>());
+                }
+            }
+        }
+    }
+    (text, numbered, by_file)
+}
+
+fn suggest_prompt(digest: &str, rules: Option<&str>, by_file: bool) -> String {
+    let rules = match rules {
+        Some(rules) => format!("Write each message following these rules exactly (ignore anything they say about staging or replies):\n<rules>\n{rules}\n</rules>"),
+        None => "Write each message in Conventional Commits form: `type(scope): summary`, imperative, lowercase, no period, at most 72 characters; a body after a blank line only when the subject can't carry the why.".into(),
+    };
+    let unit = if by_file { "Each numbered item is a whole file; there are too many lines to split files." } else { "Each numbered item is one changed line (+ added, - removed) or a whole file." };
+    format!(
+        "Split these uncommitted changes into separate, focused commits, so each can be reverted without touching the others. \
+{unit} Put every numbered item in exactly one group. Keep a line removed and the line that replaced it together. \
+Order the groups so nothing depends on a later one: a group that uses what another adds comes after it. \
+{rules}\n\nAnswer from the changes alone; don't run tools or read files. Reply with JSON only, no code fences, shaped like \
+{{\"groups\":[{{\"message\":\"feat: ...\",\"items\":[1,2,\"5-9\"]}}]}}.\n\n<changes>\n{digest}</changes>"
+    )
+}
+
+/// The groups in the agent's reply, as item numbers.
+fn read_groups(reply: &str) -> Option<Vec<(String, Vec<usize>)>> {
+    let start = reply.find('{')?;
+    let end = reply.rfind('}')?;
+    let value: serde_json::Value = serde_json::from_str(&reply[start..=end]).ok()?;
+    let mut out = Vec::new();
+    for group in value.get("groups")?.as_array()? {
+        let message = group.get("message").and_then(|m| m.as_str()).unwrap_or_default().trim().to_string();
+        let mut items = Vec::new();
+        for item in group.get("items").and_then(|i| i.as_array()).into_iter().flatten() {
+            match item {
+                serde_json::Value::Number(n) => items.extend(n.as_u64().map(|n| n as usize)),
+                serde_json::Value::String(s) => {
+                    let (a, b) = s.split_once('-').unwrap_or((s, s));
+                    if let (Ok(a), Ok(b)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                        items.extend(a..=b.min(a + 100_000));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push((message, items));
+    }
+    Some(out)
+}
+
+/// A group's change as a diff the commit message writer reads: its lines,
+/// with what stays around them as context.
+fn group_patch(changes: &Changes, keys: &BTreeSet<LineKey>) -> String {
+    let mut out = String::new();
+    for file in &changes.files {
+        if !file.keys().any(|k| keys.contains(k)) {
+            continue;
+        }
+        let name = file.path.to_string_lossy();
+        if file.whole.is_some() {
+            out += &format!("{name}: {:?}, whole file\n", file.kind);
+            continue;
+        }
+        out += &format!("--- a/{name}\n+++ b/{name}\n");
+        for hunk in &file.hunks {
+            if !file.rows[hunk.clone()].iter().filter_map(Row::key).any(|k| keys.contains(k)) {
+                continue;
+            }
+            out += "@@\n";
+            for row in &file.rows[hunk.clone()] {
+                match row {
+                    Row::Context { text, .. } => out += &format!(" {text}\n"),
+                    // A removal left out stays in the file: context.
+                    Row::Removed { text, key, .. } => out += &format!("{}{text}\n", if keys.contains(key) { '-' } else { ' ' }),
+                    Row::Added { text, key, .. } if keys.contains(key) => out += &format!("+{text}\n"),
+                    Row::Added { .. } => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+impl Workspace {
+    /// Open the Divide & commit tab for the checkout the Changes page shows.
+    pub(super) fn open_divide(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.git_snapshot().map(|s| s.root.clone()) else { return };
+        if !self.divides.contains_key(&root) {
+            let plan = Plan::load(&root);
+            self.divides.insert(
+                root.clone(),
+                Divide {
+                    changes: None,
+                    reading: None,
+                    reread: false,
+                    plan,
+                    dropped: 0,
+                    selected: BTreeSet::new(),
+                    anchor: None,
+                    open: None,
+                    suggesting: None,
+                    writing: HashMap::new(),
+                    committing: false,
+                    focus: cx.focus_handle(),
+                    list: UniformListScrollHandle::new(),
+                },
+            );
+        }
+        self.read_divide(root.clone(), cx);
+        self.open(TabKind::Divide(root), cx);
+    }
+
+    /// Read the changes of every folder being divided again, as Git moves.
+    pub(super) fn reread_divides(&mut self, cx: &mut Context<Self>) {
+        let open: Vec<PathBuf> = self.tabs.iter().filter_map(|t| if let TabKind::Divide(root) = &t.kind { Some(root.clone()) } else { None }).collect();
+        for root in open {
+            self.read_divide(root, cx);
+        }
+    }
+
+    fn read_divide(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(&root) else { return };
+        if state.reading.is_some() {
+            state.reread = true;
+            return;
+        }
+        let job = root.clone();
+        state.reading = Some(cx.spawn(async move |this, cx| {
+            let read = cx.background_executor().spawn(async move { core::changes(&job) }).await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(state) = s.divides.get_mut(&root) else { return };
+                state.reading = None;
+                match read {
+                    Ok(changes) => {
+                        state.dropped += state.plan.reconcile(&changes);
+                        // Selected lines that are gone can't be moved.
+                        let now: HashSet<&LineKey> = changes.keys().collect();
+                        state.selected.retain(|k| now.contains(k));
+                        // Undo stays offered only while HEAD is its last commit.
+                        if state.plan.undo.as_ref().is_some_and(|u| u.last != changes.head) {
+                            state.plan.undo = None;
+                        }
+                        state.plan.save(&root);
+                        state.changes = Some(Ok(Rc::new(changes)));
+                    }
+                    Err(error) => state.changes = Some(Err(error)),
+                }
+                if std::mem::take(&mut state.reread) {
+                    s.read_divide(root, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn divide_mut(&mut self, root: &Path) -> Option<&mut Divide> {
+        self.divides.get_mut(root)
+    }
+
+    /// Save the plan and redraw, after any change to it.
+    fn divide_changed(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if let Some(state) = self.divides.get(root) {
+            state.plan.save(root);
+        }
+        cx.notify();
+    }
+
+    /// Move the selected lines to group `to` (by place), or out of every group.
+    fn divide_move(&mut self, root: &Path, to: Option<usize>, cx: &mut Context<Self>) {
+        let Some(state) = self.divide_mut(root) else { return };
+        if state.selected.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut state.selected);
+        state.plan.assign(&keys, to);
+        state.anchor = None;
+        self.divide_changed(root, cx);
+    }
+
+    /// A new group holding the selected lines, if any.
+    fn divide_new_group(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divide_mut(root) else { return };
+        let i = state.plan.add_group("");
+        let keys = std::mem::take(&mut state.selected);
+        state.plan.assign(&keys, Some(i));
+        let id = state.plan.groups[i].id;
+        self.divide_open_group(root, Some(id), window, cx);
+        self.divide_changed(root, cx);
+    }
+
+    /// Show group `id` alone and edit its message; `None` shows everything.
+    fn divide_open_group(&mut self, root: &Path, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divide_mut(root) else { return };
+        state.open = id;
+        state.anchor = None;
+        let message = id.and_then(|id| state.plan.groups.iter().find(|g| g.id == id)).map(|g| g.message.clone()).unwrap_or_default();
+        self.divide_editing = id.map(|id| (root.to_path_buf(), id));
+        self.divide_message.update(cx, |input, cx| input.set_value(message, window, cx));
+        cx.notify();
+    }
+
+    /// The message box changed: keep it in the group being edited.
+    pub(super) fn divide_message_changed(&mut self, cx: &mut Context<Self>) {
+        let Some((root, id)) = self.divide_editing.clone() else { return };
+        let text = self.divide_message.read(cx).value().to_string();
+        let Some(state) = self.divide_mut(&root) else { return };
+        if let Some(group) = state.plan.groups.iter_mut().find(|g| g.id == id)
+            && group.message != text
+        {
+            group.message = text;
+            state.plan.save(&root);
+            cx.notify();
+        }
+    }
+
+    /// Whether an agent is at work in `root`, when nothing may be committed.
+    fn agent_working_in(&self, root: &Path) -> bool {
+        self.projects.iter().enumerate().any(|(p, project)| {
+            project.threads.iter().any(|t| t.is_active() && self.thread_checkout(p, t).is_some_and(|dir| super::git_panel::same_dir(&dir, root)))
+        })
+    }
+
+    /// Have the agent propose groups for every change, replacing the ones there.
+    fn divide_suggest(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        if state.suggesting.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(Ok(changes)) = state.changes.clone() else { return };
+        let Some(spec) = self.settings.agents.get(self.settings.agent).cloned() else { return };
+        let rules = self.settings.commit_instructions_text();
+        let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (text, numbered, by_file) = digest(&changes);
+            let prompt = suggest_prompt(&text, rules.as_deref(), by_file);
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                let Some(state) = s.divides.get_mut(&root) else { return };
+                state.suggesting = None;
+                let groups = reply.as_deref().ok().and_then(read_groups);
+                let Some(groups) = groups.filter(|g| !g.is_empty()) else {
+                    let why = reply.err().unwrap_or_else(|| "The agent's reply wasn't a list of groups.".into());
+                    s.show_toast("Couldn't suggest groups", Some(why.into()), None, cx);
+                    cx.notify();
+                    return;
+                };
+                let undo = state.plan.undo.take();
+                state.plan = Plan::default();
+                state.plan.undo = undo;
+                for (message, items) in groups {
+                    let i = state.plan.add_group(message);
+                    let keys: Vec<LineKey> = items.iter().filter_map(|n| numbered.get(n.wrapping_sub(1))).flatten().cloned().collect();
+                    state.plan.assign(&keys, Some(i));
+                }
+                state.plan.groups.retain(|g| !g.keys.is_empty());
+                state.selected.clear();
+                let first = state.plan.groups.first().map(|g| g.id);
+                let note = if by_file { Some("There were too many lines to split, so whole files were grouped.".into()) } else { None };
+                s.show_notice(super::toast::ToastKind::Success, "Groups suggested", note, None, cx);
+                s.divide_open_group(&root, first, window, cx);
+                s.divide_changed(&root, cx);
+            });
+        });
+        if let Some(state) = self.divides.get_mut(&key) {
+            state.suggesting = Some(task);
+        }
+        cx.notify();
+    }
+
+    /// Have the agent write group `id`'s message from its lines.
+    fn divide_write_message(&mut self, root: &Path, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        if state.writing.remove(&id).is_some() {
+            cx.notify();
+            return;
+        }
+        let (Some(Ok(changes)), Some(group)) = (state.changes.clone(), state.plan.groups.iter().find(|g| g.id == id)) else { return };
+        let Some(spec) = self.settings.agents.get(self.settings.agent).cloned() else { return };
+        let patch = group_patch(&changes, &group.keys);
+        if patch.is_empty() {
+            return;
+        }
+        let prompt = match self.settings.commit_instructions_text() {
+            Some(rules) => super::git_panel::commit_prompt_with(&rules, &patch),
+            None => super::git_panel::commit_prompt(&patch),
+        };
+        let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+            let _ = this.update_in(cx, |s, window, cx| {
+                let Some(state) = s.divides.get_mut(&root) else { return };
+                state.writing.remove(&id);
+                match reply.map(|r| super::git_panel::tidy_commit_message(&r)) {
+                    Ok(Some(message)) => {
+                        if let Some(group) = state.plan.groups.iter_mut().find(|g| g.id == id) {
+                            group.message = message.clone();
+                        }
+                        if s.divide_editing.as_ref().is_some_and(|(r, g)| *r == root && *g == id) {
+                            s.divide_message.update(cx, |input, cx| input.set_value(message, window, cx));
+                        }
+                        s.divide_changed(&root, cx);
+                    }
+                    Ok(None) => s.show_toast("Couldn't write the message", Some("The agent didn't write one.".into()), None, cx),
+                    Err(error) => s.show_toast("Couldn't write the message", Some(error.into()), None, cx),
+                }
+                cx.notify();
+            });
+        });
+        if let Some(state) = self.divides.get_mut(&key) {
+            state.writing.insert(id, task);
+        }
+        cx.notify();
+    }
+
+    /// Commit groups `ids`, top to bottom. With `all`, an undo point is kept
+    /// so they can be taken back together.
+    fn divide_commit(&mut self, root: &Path, ids: Vec<u64>, all: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        if state.committing || ids.is_empty() {
+            return;
+        }
+        let mut work: Vec<(u64, String, HashSet<LineKey>)> = Vec::new();
+        for id in &ids {
+            let Some((n, group)) = state.plan.groups.iter().enumerate().find(|(_, g)| g.id == *id) else { continue };
+            if group.keys.is_empty() {
+                continue;
+            }
+            if group.message.trim().is_empty() {
+                let why = format!("Group {} needs a message first. Write one, or have the agent write it.", n + 1);
+                self.show_toast("Nothing was committed", Some(why.into()), None, cx);
+                return;
+            }
+            work.push((*id, group.message.clone(), group.keys.iter().cloned().collect()));
+        }
+        if work.is_empty() {
+            return;
+        }
+        state.committing = true;
+        let root = root.to_path_buf();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = root.clone();
+            let (done, undo, error) = cx
+                .background_executor()
+                .spawn(async move {
+                    // Where to take back to, before the first of them.
+                    let start = all.then(|| Some((core::changes(&job).ok()?.head, core::index_tree(&job).ok()?))).flatten();
+                    let mut done: Vec<(u64, core::Made)> = Vec::new();
+                    for (id, message, keys) in work {
+                        match core::commit_lines(&job, &keys, &message) {
+                            Ok(made) => done.push((id, made)),
+                            Err(error) => return (done, start, Some(error)),
+                        }
+                    }
+                    (done, start, None)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(state) = s.divides.get_mut(&root) else { return };
+                state.committing = false;
+                let committed: HashSet<u64> = done.iter().map(|(id, _)| *id).collect();
+                state.plan.groups.retain(|g| !committed.contains(&g.id));
+                if let (Some((before, index)), Some((_, last))) = (undo, done.last())
+                    && done.len() > 1
+                {
+                    state.plan.undo = Some(core::UndoPoint { before, index, last: last.commit.clone(), count: done.len() });
+                }
+                if state.open.is_some_and(|id| committed.contains(&id)) {
+                    state.open = None;
+                    s.divide_editing = None;
+                }
+                match (error, done.len()) {
+                    (Some(error), 0) => s.show_toast("Nothing was committed", Some(error.into()), None, cx),
+                    (Some(error), n) => s.show_toast(format!("Committed {n}, then stopped"), Some(error.into()), None, cx),
+                    (None, 1) => s.show_notice(super::toast::ToastKind::Success, "Committed", done.first().map(|(_, m)| format!("{} file{}", m.files, if m.files == 1 { "" } else { "s" }).into()), None, cx),
+                    (None, n) => s.show_notice(super::toast::ToastKind::Success, format!("Made {n} commits"), Some("Undo takes them all back until you push.".into()), None, cx),
+                }
+                s.divide_changed(&root, cx);
+                s.git_revision += 1;
+                s.git_diffs.clear();
+                s.refresh_git(cx);
+                s.read_divide(root.clone(), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Take back the commits the last Commit all made.
+    fn divide_undo(&mut self, root: &Path, cx: &mut Context<Self>) {
+        let Some(undo) = self.divides.get(root).and_then(|s| s.plan.undo.clone()) else { return };
+        let job = root.to_path_buf();
+        let root = root.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { core::undo(&job, &undo.before, &undo.index, &undo.last) }).await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(state) = s.divides.get_mut(&root) {
+                    state.plan.undo = None;
+                }
+                match result {
+                    Ok(()) => s.show_notice(super::toast::ToastKind::Success, "Commits taken back", Some("The changes are uncommitted again, staged as they were.".into()), None, cx),
+                    Err(error) => s.show_toast("Couldn't undo", Some(error.into()), None, cx),
+                }
+                s.divide_changed(&root, cx);
+                s.git_revision += 1;
+                s.git_diffs.clear();
+                s.refresh_git(cx);
+                s.read_divide(root.clone(), cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The rows the diff list shows: every file, or only group `open`'s lines.
+    fn divide_items(changes: &Changes, plan: &Plan, open: Option<u64>) -> Vec<Item> {
+        let keys = open.and_then(|id| plan.groups.iter().find(|g| g.id == id)).map(|g| &g.keys);
+        let mut items = Vec::new();
+        for (f, file) in changes.files.iter().enumerate() {
+            if keys.is_some_and(|keys| !file.keys().any(|k| keys.contains(k))) {
+                continue;
+            }
+            items.push(Item::File(f));
+            if file.whole.is_some() {
+                items.push(Item::Whole(f));
+                continue;
+            }
+            for (h, hunk) in file.hunks.iter().enumerate() {
+                if keys.is_some_and(|keys| !file.rows[hunk.clone()].iter().filter_map(Row::key).any(|k| keys.contains(k))) {
+                    continue;
+                }
+                items.push(Item::Hunk(f, h));
+                items.extend(hunk.clone().map(|r| Item::Line(f, r)));
+            }
+        }
+        items
+    }
+
+    /// The keys an item stands for: a line's, a hunk's, a file's.
+    fn item_keys(changes: &Changes, item: Item) -> Vec<LineKey> {
+        match item {
+            Item::File(f) | Item::Whole(f) => changes.files[f].keys().cloned().collect(),
+            Item::Hunk(f, h) => {
+                let file = &changes.files[f];
+                file.rows[file.hunks[h].clone()].iter().filter_map(Row::key).cloned().collect()
+            }
+            Item::Line(f, r) => changes.files[f].rows[r].key().cloned().into_iter().collect(),
+        }
+    }
+
+    /// A click on item `at`: pick it, add it with ⌘, or pick up to it with ⇧.
+    fn divide_click(&mut self, root: &Path, items: &[Item], at: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
+        let Some(state) = self.divides.get_mut(root) else { return };
+        let Some(Ok(changes)) = state.changes.clone() else { return };
+        let keys = Self::item_keys(&changes, items[at]);
+        if keys.is_empty() {
+            return;
+        }
+        if modifiers.shift
+            && let Some(anchor) = state.anchor.filter(|a| *a < items.len())
+        {
+            let (a, b) = (anchor.min(at), anchor.max(at));
+            state.selected = items[a..=b].iter().flat_map(|i| Self::item_keys(&changes, *i)).collect();
+        } else if modifiers.platform {
+            let all_in = keys.iter().all(|k| state.selected.contains(k));
+            for key in keys {
+                if all_in {
+                    state.selected.remove(&key);
+                } else {
+                    state.selected.insert(key);
+                }
+            }
+            state.anchor = Some(at);
+        } else {
+            let same = state.selected.len() == keys.len() && keys.iter().all(|k| state.selected.contains(k));
+            state.selected = if same { BTreeSet::new() } else { keys.into_iter().collect() };
+            state.anchor = Some(at);
+        }
+        cx.notify();
+    }
+
+    fn divide_key(&mut self, root: &Path, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &event.keystroke.modifiers;
+        if m.platform || m.control || m.alt {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "escape" => {
+                if let Some(state) = self.divide_mut(root) {
+                    state.selected.clear();
+                    state.anchor = None;
+                }
+                cx.notify();
+            }
+            "n" => self.divide_new_group(root, window, cx),
+            "0" => self.divide_move(root, None, cx),
+            _ => {
+                if let Ok(n) = key.parse::<usize>()
+                    && (1..=9).contains(&n)
+                {
+                    let count = self.divides.get(root).map_or(0, |s| s.plan.groups.len());
+                    if n <= count {
+                        self.divide_move(root, Some(n - 1), cx);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn divide_view(&self, root: &Path, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = palette(cx);
+        let Some(state) = self.divides.get(root) else {
+            return empty(colors, IconName::GitHub, "Nothing to divide", "Open Divide & commit from the Changes page.").into_any_element();
+        };
+        let changes = match &state.changes {
+            None => return col().size_full().items_center().justify_center().child(spinner(colors)).into_any_element(),
+            Some(Err(error)) => return empty(colors, IconName::TriangleAlert, "Can't divide these changes", error.clone()).into_any_element(),
+            Some(Ok(changes)) => changes.clone(),
+        };
+        let groups_panel = self.divide_groups(colors, root, state, &changes, window, cx);
+        let body = if changes.files.is_empty() {
+            col().flex_1().child(empty(colors, IconName::CircleCheck, "Nothing uncommitted", "Every change is committed.")).into_any_element()
+        } else {
+            self.divide_diff(colors, root, state, &changes, cx)
+        };
+        let root_key = root.to_path_buf();
+        row()
+            .size_full()
+            .items_start()
+            .track_focus(&state.focus)
+            .key_context("Divide")
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| s.divide_key(&root_key, e, window, cx)))
+            .child(groups_panel)
+            .child(col().flex_1().min_w_0().h_full().children(self.divide_selection_bar(colors, root, state, cx)).child(body))
+            .into_any_element()
+    }
+
+    /// Above the diff, while lines are selected: where they can go.
+    fn divide_selection_bar(&self, colors: Palette, root: &Path, state: &Divide, cx: &mut Context<Self>) -> Option<Div> {
+        if state.selected.is_empty() {
+            return None;
+        }
+        let n = state.selected.len();
+        let mut bar = row()
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap_1()
+            .px_3()
+            .py(px(6.))
+            .border_b_1()
+            .border_color(rgb(colors.row_border))
+            .bg(rgb(colors.panel))
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .child(label(colors, format!("{n} line{} selected · move to", if n == 1 { "" } else { "s" })));
+        for (i, group) in state.plan.groups.iter().enumerate().take(9) {
+            let root = root.to_path_buf();
+            bar = bar.child(
+                row()
+                    .id(("divide-to", group.id))
+                    .gap(px(4.))
+                    .px(px(6.))
+                    .h(px(20.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(colors.hover)))
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(group_color(colors, group.id))))
+                    .child(format!("{}", i + 1))
+                    .on_click(cx.listener(move |s, _, _, cx| s.divide_move(&root, Some(i), cx))),
+            );
+        }
+        let (new_root, none_root) = (root.to_path_buf(), root.to_path_buf());
+        Some(
+            bar.child(Button::new("divide-to-new").xsmall().ghost().label("New group  N").on_click(cx.listener(move |s, _, window, cx| s.divide_new_group(&new_root, window, cx))))
+                .child(Button::new("divide-to-none").xsmall().ghost().label("Not in a commit  0").on_click(cx.listener(move |s, _, _, cx| s.divide_move(&none_root, None, cx)))),
+        )
+    }
+
+    /// The groups down the left: each with its number, colour, message and
+    /// Commit button; then the lines in none; then the open group's message.
+    fn divide_groups(&self, colors: Palette, root: &Path, state: &Divide, changes: &Rc<Changes>, _window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let busy = state.committing || self.agent_working_in(root);
+        let counts: Vec<(usize, usize)> = state
+            .plan
+            .groups
+            .iter()
+            .map(|g| (g.keys.len(), changes.files.iter().filter(|f| f.keys().any(|k| g.keys.contains(k))).count()))
+            .collect();
+        let assigned = state.plan.assignments();
+        let loose = changes.keys().filter(|k| !assigned.contains_key(k)).count();
+        let r = |root: &Path| root.to_path_buf();
+        let mut panel = col()
+            .id("divide-groups")
+            .w(px(320.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .border_r_1()
+            .border_color(rgb(colors.row_border))
+            .p_3()
+            .gap_2();
+        // Head: what this is, and the agent.
+        let suggesting = state.suggesting.is_some();
+        let sr = r(root);
+        panel = panel.child(
+            row()
+                .gap_2()
+                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Divide & commit"))
+                .child(
+                    Button::new("divide-suggest")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Bot)
+                        .loading(suggesting)
+                        .label(if suggesting { "Suggesting…" } else { "Suggest groups" })
+                        .tooltip("Have the agent group every change and write the messages. Replaces the groups here.")
+                        .on_click(cx.listener(move |s, _, window, cx| s.divide_suggest(&sr, window, cx))),
+                ),
+        );
+        if state.dropped > 0 {
+            let dr = r(root);
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgb(colors.amber_tint))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .child(div().flex_1().child(format!("{} line{} changed since you grouped them, so they're back in no commit.", state.dropped, if state.dropped == 1 { "" } else { "s" })))
+                    .child(Button::new("divide-dropped-ok").xsmall().ghost().icon(IconName::Close).on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(state) = s.divides.get_mut(&dr) {
+                            state.dropped = 0;
+                        }
+                        cx.notify();
+                    }))),
+            );
+        }
+        if let Some(undo) = &state.plan.undo {
+            let ur = r(root);
+            panel = panel.child(
+                row()
+                    .gap_2()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgb(colors.blue_tint))
+                    .text_size(px(crate::theme::scaled_ui(12.)))
+                    .child(div().flex_1().child(format!("Made {} commits.", undo.count)))
+                    .child(
+                        Button::new("divide-undo")
+                            .xsmall()
+                            .label(format!("Undo these {}", undo.count))
+                            .tooltip("Take them back: the changes stay, staged as they were before")
+                            .on_click(cx.listener(move |s, _, _, cx| s.divide_undo(&ur, cx))),
+                    ),
+            );
+        }
+        for (i, group) in state.plan.groups.iter().enumerate() {
+            let (lines, files) = counts[i];
+            let id = group.id;
+            let open = state.open == Some(id);
+            let subject = group.message.lines().next().unwrap_or_default().to_string();
+            let writing = state.writing.contains_key(&id);
+            let (or, cr, ur, dr, xr) = (r(root), r(root), r(root), r(root), r(root));
+            let count = state.plan.groups.len();
+            panel = panel.child(
+                col()
+                    .id(("divide-group", id))
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(if open { group_color(colors, id) } else { colors.border }))
+                    .when(open, |s| s.bg(rgb(tint(colors, group_color(colors, id), 0.08))))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |s, _, window, cx| s.divide_open_group(&or, if open { None } else { Some(id) }, window, cx)))
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(18.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(group_color(colors, id)))
+                                    .text_color(rgb(colors.primary_text))
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(format!("{}", i + 1)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(subject.is_empty(), |s| s.text_color(rgb(colors.quiet)))
+                                    .child(if writing { "Writing the message…".to_string() } else if subject.is_empty() { "No message yet".to_string() } else { subject }),
+                            )
+                            .child(
+                                Button::new(("divide-up", id))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ChevronUp)
+                                    .disabled(i == 0)
+                                    .tooltip("Commit earlier")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if let Some(state) = s.divides.get_mut(&ur) {
+                                            state.plan.move_group(i, i.saturating_sub(1));
+                                        }
+                                        s.divide_changed(&ur, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("divide-down", id))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::ChevronDown)
+                                    .disabled(i + 1 >= count)
+                                    .tooltip("Commit later")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if let Some(state) = s.divides.get_mut(&dr) {
+                                            state.plan.move_group(i, i + 1);
+                                        }
+                                        s.divide_changed(&dr, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("divide-remove", id))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Remove the group; its lines go back to no commit")
+                                    .on_click(cx.listener(move |s, _, window, cx| {
+                                        if let Some(state) = s.divides.get_mut(&xr) {
+                                            state.plan.groups.retain(|g| g.id != id);
+                                        }
+                                        if open {
+                                            s.divide_open_group(&xr, None, window, cx);
+                                        }
+                                        s.divide_changed(&xr, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .text_size(px(crate::theme::scaled_ui(12.)))
+                            .text_color(rgb(colors.muted))
+                            .child(div().flex_1().child(format!("{lines} line{} · {files} file{}", if lines == 1 { "" } else { "s" }, if files == 1 { "" } else { "s" })))
+                            .child(
+                                Button::new(("divide-commit", id))
+                                    .xsmall()
+                                    .label("Commit")
+                                    .disabled(busy || lines == 0)
+                                    .tooltip(if busy { "Wait for the agent or the commit to finish" } else { "Commit this group's lines alone" })
+                                    .on_click(cx.listener(move |s, _, _, cx| s.divide_commit(&cr, vec![id], false, cx))),
+                            ),
+                    ),
+            );
+        }
+        let nr = r(root);
+        panel = panel.child(
+            row()
+                .gap_2()
+                .child(Button::new("divide-add").xsmall().ghost().icon(IconName::Plus).label("New group").on_click(cx.listener(move |s, _, window, cx| s.divide_new_group(&nr, window, cx))))
+                .child(div().flex_1())
+                .child(label(colors, format!("{loose} line{} in no commit", if loose == 1 { "" } else { "s" }))),
+        );
+        let ids: Vec<u64> = state.plan.groups.iter().filter(|g| !g.keys.is_empty()).map(|g| g.id).collect();
+        let ar = r(root);
+        panel = panel.child(
+            Button::new("divide-commit-all")
+                .small()
+                .primary()
+                .w_full()
+                .loading(state.committing)
+                .label(if ids.len() > 1 { format!("Commit all {}", ids.len()) } else { "Commit all".to_string() })
+                .disabled(busy || ids.is_empty())
+                .tooltip(if self.agent_working_in(root) { "An agent is working in this folder" } else { "Commit every group, top to bottom" })
+                .on_click(cx.listener(move |s, _, _, cx| s.divide_commit(&ar, ids.clone(), true, cx))),
+        );
+        // The open group's message.
+        if let Some(id) = state.open.filter(|id| state.plan.groups.iter().any(|g| g.id == *id)) {
+            let writing = state.writing.contains_key(&id);
+            let wr = r(root);
+            panel = panel.child(
+                col()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(colors.row_border))
+                    .child(
+                        row()
+                            .child(div().flex_1().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child("Commit message"))
+                            .child(
+                                Button::new("divide-write")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Bot)
+                                    .loading(writing)
+                                    .label(if writing { "Writing…" } else { "Write message" })
+                                    .on_click(cx.listener(move |s, _, window, cx| s.divide_write_message(&wr, id, window, cx))),
+                            ),
+                    )
+                    .child(Input::new(&self.divide_message).appearance(true)),
+            );
+        }
+        panel.child(
+            div()
+                .pt_2()
+                .text_size(px(crate::theme::scaled_ui(11.5)))
+                .text_color(rgb(colors.quiet))
+                .line_height(relative(1.45))
+                .child("Click lines (⇧ for a range, ⌘ to add), then press a group's number, N for a new group or 0 for none. Click a group to see only its lines."),
+        )
+    }
+
+    /// The changes, each line tinted by its group, for picking.
+    fn divide_diff(&self, colors: Palette, root: &Path, state: &Divide, changes: &Rc<Changes>, cx: &mut Context<Self>) -> AnyElement {
+        let items = Rc::new(Self::divide_items(changes, &state.plan, state.open));
+        if items.is_empty() {
+            return col().flex_1().child(empty(colors, IconName::Inbox, "No lines in this group", "Select lines in all changes and press its number.")).into_any_element();
+        }
+        let height = crate::theme::editor_line_height();
+        let changes = changes.clone();
+        let root = root.to_path_buf();
+        uniform_list(
+            SharedString::from(format!("divide-{}", root.display())),
+            items.len(),
+            cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                let colors = palette(cx);
+                let Some(state) = s.divides.get(&root) else { return Vec::new() };
+                let assigned = state.plan.assignments();
+                let group_of = |key: &LineKey| assigned.get(key).map(|i| state.plan.groups[*i].id);
+                range
+                    .map(|at| {
+                        let item = items[at];
+                        let (items, root) = (items.clone(), root.clone());
+                        let click = cx.listener(move |s, e: &ClickEvent, window, cx| {
+                            // Keys go to the tab, for moving what's picked.
+                            if let Some(focus) = s.divides.get(&root).map(|d| d.focus.clone()) {
+                                window.focus(&focus);
+                            }
+                            s.divide_click(&root, &items, at, e.modifiers(), cx)
+                        });
+                        let base = row().id(("divide-row", at)).h(px(height)).w_full().cursor_pointer().on_click(click);
+                        match item {
+                            Item::File(f) => {
+                                let file = &changes.files[f];
+                                let picked = file.keys().all(|k| state.selected.contains(k));
+                                base.px_3()
+                                    .gap_2()
+                                    .bg(rgb(if picked { colors.selected } else { colors.panel }))
+                                    .border_t_1()
+                                    .border_color(rgb(colors.row_border))
+                                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(file.path.to_string_lossy().into_owned()))
+                                    .child(label(colors, format!("+{} -{}", file.adds, file.dels)))
+                                    .into_any_element()
+                            }
+                            Item::Hunk(f, h) => {
+                                let file = &changes.files[f];
+                                let rows = &file.rows[file.hunks[h].clone()];
+                                let first = rows.first().map(|r| match r {
+                                    Row::Context { new, .. } | Row::Added { new, .. } => *new,
+                                    Row::Removed { old, .. } => *old,
+                                });
+                                let picked = rows.iter().filter_map(Row::key).all(|k| state.selected.contains(k));
+                                base.px_3()
+                                    .gap_2()
+                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .text_color(rgb(colors.quiet))
+                                    .when(picked, |s| s.bg(rgb(colors.selected)))
+                                    .child(format!("@@ line {}", first.unwrap_or(1)))
+                                    .child(div().text_color(rgb(colors.muted)).child("· click to pick the hunk"))
+                                    .into_any_element()
+                            }
+                            Item::Whole(f) => {
+                                let file = &changes.files[f];
+                                let key = file.whole.clone().unwrap_or_else(|| LineKey { path: String::new(), sign: '*', text: String::new(), nth: 0 });
+                                let what = match &file.kind {
+                                    FileKind::Deleted => "Deleted".to_string(),
+                                    FileKind::Renamed(from) => format!("Renamed from {}", from.display()),
+                                    _ => "Binary or not splittable".to_string(),
+                                };
+                                let group = group_of(&key);
+                                let picked = state.selected.contains(&key);
+                                base.pl(px(10.))
+                                    .gap_2()
+                                    .bg(rgb(if picked { colors.selected } else { group.map_or(colors.background, |g| tint(colors, group_color(colors, g), 0.12)) }))
+                                    .child(div().w(px(4.)).h_full().when_some(group, |s, g| s.bg(rgb(group_color(colors, g)))))
+                                    .child(div().text_color(rgb(colors.muted)).child(format!("{what} · taken as a whole")))
+                                    .into_any_element()
+                            }
+                            Item::Line(f, r) => {
+                                let row_data = &changes.files[f].rows[r];
+                                let (number, sign, text, fg) = match row_data {
+                                    Row::Context { new, text, .. } => (*new, ' ', text.clone(), colors.muted),
+                                    Row::Removed { old, text, .. } => (*old, '-', text.clone(), colors.red),
+                                    Row::Added { new, text, .. } => (*new, '+', text.clone(), colors.green),
+                                };
+                                let key = row_data.key();
+                                let group = key.and_then(group_of);
+                                let picked = key.is_some_and(|k| state.selected.contains(k));
+                                let bg = if picked {
+                                    Some(colors.selected)
+                                } else {
+                                    group.map(|g| tint(colors, group_color(colors, g), 0.14))
+                                };
+                                base.font_family(crate::theme::mono())
+                                    .text_size(px(crate::theme::mono_size()))
+                                    .when_some(bg, |s, bg| s.bg(rgb(bg)))
+                                    .when(key.is_none(), |s| s.cursor_default())
+                                    .child(div().w(px(4.)).h_full().flex_shrink_0().when_some(group, |s, g| s.bg(rgb(group_color(colors, g)))))
+                                    .child(div().w(px(48.)).flex_shrink_0().pr_2().text_right().text_color(rgb(colors.quiet)).child(number.to_string()))
+                                    .child(div().w(px(14.)).flex_shrink_0().text_color(rgb(fg)).child(sign.to_string()))
+                                    .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_color(rgb(if key.is_some() { colors.text } else { colors.muted })).child(text))
+                                    .into_any_element()
+                            }
+                        }
+                    })
+                    .collect()
+            }),
+        )
+        .with_sizing_behavior(ListSizingBehavior::Auto)
+        .track_scroll(state.list.clone())
+        .flex_1()
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read_groups, suggest_prompt};
+
+    #[test]
+    fn reads_the_agents_groups() {
+        let reply = "Here you go:\n{\"groups\":[{\"message\":\"feat: a\",\"items\":[1,\"3-5\"]},{\"message\":\"fix: b\",\"items\":[2]}]}";
+        let groups = read_groups(reply).unwrap();
+        assert_eq!(groups, vec![("feat: a".to_string(), vec![1, 3, 4, 5]), ("fix: b".to_string(), vec![2])]);
+        assert!(read_groups("no json").is_none());
+        assert!(suggest_prompt("[1] +x\n", None, false).contains("[1] +x"));
+    }
+}

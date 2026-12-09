@@ -137,6 +137,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
         TabKind::GitOutput(_) => Glyph::Branch.into(),
         TabKind::Browser(_) => Glyph::Globe.into(),
         TabKind::Commits(_) => Glyph::Graph.into(),
+        TabKind::Divide(_) => Glyph::Branch.into(),
         TabKind::Subagent(_) => Glyph::Subagent.into(),
     }
 }
@@ -1212,6 +1213,10 @@ impl Workspace {
                 let many = self.current_project().roots().len() > 1;
                 ("Commits".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
             }
+            TabKind::Divide(root) => {
+                let many = self.current_project().roots().len() > 1;
+                ("Divide & commit".to_string(), if many { crate::model::folder_name(root) } else { String::new() })
+            }
             TabKind::CommitDiff(_, sha, path) => {
                 let shown = path.to_string_lossy();
                 let (name, dir) = split_path(&shown);
@@ -1271,6 +1276,7 @@ impl Workspace {
                     TabKind::ServerLog(name, root) => format!("{name} logs · {}", full(root)),
                     TabKind::GitOutput(root) => format!("Git output · {}", full(root)),
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
+                    TabKind::Divide(root) => format!("Divide & commit · {}", full(root)),
                     TabKind::TurnDiff { root, path: Some(path), .. } => format!("One turn's changes · {}", full(&root.join(path))),
                     TabKind::TurnDiff { root, path: None, .. } => format!("Everything one turn changed · {}", full(root)),
                     TabKind::Plan => "This thread's plan".to_string(),
@@ -1420,7 +1426,7 @@ impl Workspace {
                     "Nothing is unstaged in this file anymore. This diff is out of date."
                 })
             }
-            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::TurnDiff { .. } | TabKind::Plan | TabKind::CommitMessage => None,
+            TabKind::Chat | TabKind::Terminal(_) | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::Commits(_) | TabKind::Divide(_) | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::TurnDiff { .. } | TabKind::Plan | TabKind::CommitMessage => None,
         }
     }
 
@@ -1437,6 +1443,7 @@ impl Workspace {
             TabKind::GitOutput(root) => return self.git_output_view(root, cx),
             TabKind::Browser(id) => return self.browser_view(*id, cx),
             TabKind::Commits(root) => return self.history_view(root, window, cx),
+            TabKind::Divide(root) => return self.divide_view(root, window, cx),
             TabKind::TurnDiff { root, start, end, path: Some(path) } => return self.turn_diff_view(root, start, end, path, window, cx),
             TabKind::TurnDiff { root, start, end, path: None } => return self.turn_all_view(root, start, end, window, cx),
             TabKind::Plan => return self.plan_view(window, cx),

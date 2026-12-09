@@ -225,6 +225,7 @@ pub enum LastTab {
     GitDiff { path: PathBuf, staged: bool },
     Terminal { cwd: PathBuf },
     Commits { root: PathBuf },
+    Divide { root: PathBuf },
     TurnDiff { root: PathBuf, start: String, end: String, path: Option<PathBuf> },
     Plan,
 }
