@@ -733,6 +733,7 @@ impl Workspace {
         };
         // The user's own rules, read fresh each time, else the built-in ones.
         let rules = self.settings.commit_instructions_text();
+        let picks = self.settings.commit_picks.get(&spec.name).cloned().unwrap_or_default();
         let task = cx.spawn({
             let folder = folder.clone();
             async move |this, cx| {
@@ -744,7 +745,7 @@ impl Workspace {
                             Some(rules) => commit_prompt_with(rules, &changes),
                             None => commit_prompt(&changes),
                         };
-                        let reply = crate::agent::ask_once(spec, root, prompt).await?;
+                        let reply = crate::agent::ask_once(spec, root, prompt, picks).await?;
                         tidy_commit_message(&reply).ok_or_else(|| "The agent didn't write a message".to_string())
                     })
                     .await;
@@ -1632,7 +1633,7 @@ impl Workspace {
             .justify_center()
             .rounded(px(5.))
             .text_color(rgb(colors.muted))
-            .child(icon(IconName::Scissors).size(px(13.)))
+            .child(icon(Glyph::Branch).size(px(13.)))
             .tooltip(move |window, cx| {
                 gpui_component::tooltip::Tooltip::new(if enabled { "Divide & commit: split the changes into several commits" } else { "Nothing to divide" }).build(window, cx)
             })

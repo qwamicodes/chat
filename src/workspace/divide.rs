@@ -292,7 +292,7 @@ impl Workspace {
     }
 
     /// A new group holding the selected lines, if any.
-    fn divide_new_group(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn divide_new_group(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.divide_mut(root) else { return };
         let i = state.plan.add_group("");
         let keys = std::mem::take(&mut state.selected);
@@ -348,7 +348,7 @@ impl Workspace {
         let task = cx.spawn_in(window, async move |this, cx| {
             let (text, numbered, by_file) = digest(&changes);
             let prompt = suggest_prompt(&text, rules.as_deref(), by_file);
-            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
             let _ = this.update_in(cx, |s, window, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.suggesting = None;
@@ -401,7 +401,7 @@ impl Workspace {
         };
         let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
         let task = cx.spawn_in(window, async move |this, cx| {
-            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
             let _ = this.update_in(cx, |s, window, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.writing.remove(&id);
@@ -429,7 +429,7 @@ impl Workspace {
 
     /// Commit groups `ids`, top to bottom. With `all`, an undo point is kept
     /// so they can be taken back together.
-    fn divide_commit(&mut self, root: &Path, ids: Vec<u64>, all: bool, cx: &mut Context<Self>) {
+    pub(super) fn divide_commit(&mut self, root: &Path, ids: Vec<u64>, all: bool, cx: &mut Context<Self>) {
         let Some(state) = self.divides.get_mut(root) else { return };
         if state.committing || ids.is_empty() {
             return;

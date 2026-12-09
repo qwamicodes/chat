@@ -1688,6 +1688,25 @@ mod tests {
     }
 
     #[test]
+    fn picks_apply_before_the_session_is_ready() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let spec = AgentSpec::new("Mock", "python3", &[script]);
+        let picks = vec![("model".into(), "small".into()), ("model".into(), "no such model".into())];
+        let (_commands, mut events, run) = connect(spec, std::env::temp_dir(), Vec::new(), None, picks, None, None);
+        std::thread::spawn(move || block_on(run));
+        let mut next = move || block_on(events.next()).expect("connection closed early");
+        let Event::Ready { settings, .. } = (0..10).map(|_| next()).find(|e| !matches!(e, Event::Commands(_))).unwrap() else {
+            panic!("expected Ready first")
+        };
+        // The model asked for is on; one the agent doesn't offer is passed over.
+        let model = settings.iter().find(|s| s.role == Role::Model).unwrap();
+        assert_eq!(model.current_name(), "Mock Small");
+    }
+
+    #[test]
     fn talks_to_the_mock_agent() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/mock-agent.py");
         if std::process::Command::new("python3").arg("--version").output().is_err() {

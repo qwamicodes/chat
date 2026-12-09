@@ -83,7 +83,7 @@ impl Workspace {
         let prompt = follow_up_prompt(current, request);
         self.retitling.insert(id);
         cx.spawn(async move |this, cx| {
-            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt)).await;
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
             let _ = this.update(cx, |s, cx| {
                 s.retitling.remove(&id);
                 let Some(title) = reply.ok().and_then(|r| tidy_title(&r)) else { return };
@@ -124,7 +124,7 @@ impl Workspace {
         self.retitling.insert(id);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, title_prompt(&digest))).await;
+            let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, title_prompt(&digest), Vec::new())).await;
             let _ = this.update(cx, |s, cx| {
                 s.retitling.remove(&id);
                 match reply.map(|r| tidy_title(&r)) {
