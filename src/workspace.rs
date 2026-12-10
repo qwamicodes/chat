@@ -485,6 +485,8 @@ pub struct Workspace {
     divide_editing: Option<(PathBuf, u64)>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
+    /// Tabs of every staged (true) or unstaged change, by their two checkpoints.
+    section_diffs: HashMap<(String, String), bool>,
     /// What was typed for each message still queued, by its id, to edit it again.
     queued_drafts: HashMap<u64, composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
@@ -874,6 +876,7 @@ impl Workspace {
             steer_override: None,
             plan_explains: HashMap::new(),
             refill_composer: None,
+            section_diffs: HashMap::new(),
             queued_drafts: HashMap::new(),
             turn_overlaps: HashMap::new(),
             prs: HashMap::new(),

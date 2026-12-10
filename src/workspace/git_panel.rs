@@ -2139,8 +2139,21 @@ impl Workspace {
                     .child(count_badge(colors, entries.len()))
                     .child(div().flex_1().h(px(1.)).bg(rgb(colors.row_border)))
                     .when(!conflicts, |s| {
-                        s.child(stat(colors, adds, dels))
-                            .child(self.discard_button(("discard-section", n), section, cx))
+                        s.child(
+                            // Every file's change in this section, in one tab to read and stage.
+                            div()
+                                .id(("section-diff", n))
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)))
+                                .child(stat(colors, adds, dels))
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(if staged { "See every staged change" } else { "See every unstaged change" }).build(w, cx)
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| s.open_section_diff(staged, cx))),
+                        )
+                        .child(self.discard_button(("discard-section", n), section, cx))
                     })
                     .when(conflicts, |s| {
                         s.child(
@@ -2599,6 +2612,45 @@ impl Workspace {
             .child(self.divide_button(colors, !visible.is_empty() && !conflicted, cx))
             .child(self.stash_button(colors, !visible.is_empty() && !conflicted, staged > 0, cx));
         page.child(summary).child(commit_box).children(footer)
+    }
+
+    /// Every staged or unstaged change in one tab, as a turn's changes show:
+    /// HEAD to the index, or the index to the files, each side kept as a
+    /// checkpoint. Opening it again shows the changes as they are now.
+    pub(super) fn open_section_diff(&mut self, staged: bool, cx: &mut Context<Self>) {
+        let Some(dir) = self.git_snapshot().map(|s| s.root.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            let sides = cx
+                .background_executor()
+                .spawn(async move {
+                    let (root, head, index) = git::index_checkpoint(&dir)?;
+                    if staged {
+                        return Ok((root, head, index));
+                    }
+                    let (_, files) = git::checkpoint(&root)?;
+                    Ok::<_, String>((root, index, files))
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| match sides {
+                Ok((root, start, end)) => {
+                    let kind = TabKind::TurnDiff { root, start: start.clone(), end: end.clone(), path: None };
+                    // One such tab per side: an older one shows the new changes instead.
+                    let older = s.tabs.iter().position(|t| matches!(&t.kind, TabKind::TurnDiff { start, end, path: None, .. } if s.section_diffs.get(&(start.clone(), end.clone())) == Some(&staged)));
+                    s.section_diffs.insert((start, end), staged);
+                    match older {
+                        Some(at) => {
+                            s.tabs[at].kind = kind;
+                            s.active = at;
+                            s.turn_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        }
+                        None => s.open(kind, cx),
+                    }
+                }
+                Err(error) => s.show_toast("Couldn't show the changes", Some(error.into()), None, cx),
+            });
+        })
+        .detach();
     }
 
     pub(super) fn git_diff_view(&self, path: &Path, staged: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {

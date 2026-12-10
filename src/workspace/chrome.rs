@@ -1237,7 +1237,11 @@ impl Workspace {
                 let (name, _) = split_path(&full);
                 (name.to_string(), "Turn".to_string())
             }
-            TabKind::TurnDiff { path: None, .. } => ("Turn changes".to_string(), String::new()),
+            TabKind::TurnDiff { start, end, path: None, .. } => match self.section_diffs.get(&(start.clone(), end.clone())) {
+                Some(true) => ("Staged changes".to_string(), String::new()),
+                Some(false) => ("Unstaged changes".to_string(), String::new()),
+                None => ("Turn changes".to_string(), String::new()),
+            },
             TabKind::Plan => ("Plan".to_string(), String::new()),
             TabKind::CommitMessage => ("Commit message".to_string(), String::new()),
         }
@@ -1278,7 +1282,11 @@ impl Workspace {
                     TabKind::Commits(root) => format!("Commits · {}", full(root)),
                     TabKind::Divide(root) => format!("Divide & commit · {}", full(root)),
                     TabKind::TurnDiff { root, path: Some(path), .. } => format!("One turn's changes · {}", full(&root.join(path))),
-                    TabKind::TurnDiff { root, path: None, .. } => format!("Everything one turn changed · {}", full(root)),
+                    TabKind::TurnDiff { root, start, end, path: None } => match self.section_diffs.get(&(start.clone(), end.clone())) {
+                        Some(true) => format!("Every staged change · {}", full(root)),
+                        Some(false) => format!("Every unstaged change · {}", full(root)),
+                        None => format!("Everything one turn changed · {}", full(root)),
+                    },
                     TabKind::Plan => "This thread's plan".to_string(),
                     TabKind::CommitMessage => "The commit message, full size".to_string(),
                     TabKind::CommitDiff(root, sha, path) => format!("Commit {} · {}", super::history::short(sha), full(&root.join(path))),
