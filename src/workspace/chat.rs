@@ -345,7 +345,7 @@ impl Workspace {
     fn transcript_footer(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Vec<Div> {
         let mut items = Vec::new();
         for (n, queued) in thread.queued.iter().enumerate() {
-            items.push(self.queued_block(colors, n, &queued.shown));
+            items.push(self.queued_block(colors, n, thread.id, queued.id, &queued.shown, thread.state.busy() && !(thread.ready && thread.supports_steering), cx));
         }
         if thread.state == ThreadState::Running {
             items.push(

@@ -74,6 +74,8 @@ pub struct FileChanges {
     /// Lines changed in the file, added and removed.
     pub adds: usize,
     pub dels: usize,
+    /// The file at HEAD and on disk, for a file split by lines; for drawing.
+    pub texts: Option<(String, String)>,
 }
 
 impl FileChanges {
@@ -266,6 +268,7 @@ pub fn changes(dir: &Path) -> Result<Changes, String> {
             whole: Some(whole_key('*')),
             adds: entry.unstaged_stat.or(entry.staged_stat).map_or(0, |s| s.0 as usize),
             dels: entry.unstaged_stat.or(entry.staged_stat).map_or(0, |s| s.1 as usize),
+            texts: None,
         };
         // Fully staged, a whole file's change counts as staged.
         let index_matches_disk = entry.worktree == b'.' && !entry.untracked();
@@ -312,7 +315,7 @@ pub fn changes(dir: &Path) -> Result<Changes, String> {
             }
         }
         let kind = if in_head { FileKind::Edited } else { FileKind::Added };
-        files.push(FileChanges { path: entry.path.clone(), kind, rows, hunks, whole: None, adds, dels });
+        files.push(FileChanges { path: entry.path.clone(), kind, rows, hunks, whole: None, adds, dels, texts: Some((old, new)) });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(Changes { root, head, files, staged })

@@ -14,10 +14,24 @@ use gpui_component::{
 };
 use std::collections::BTreeSet;
 
+/// The line between the groups and the diff, while it is dragged. Nothing follows the cursor.
+#[derive(Clone)]
+struct DivideEdge;
+impl Render for DivideEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// A file's syntax colours at HEAD and on disk.
+type Colours = (Option<Rc<syntax::Highlights>>, Option<Rc<syntax::Highlights>>);
+
 /// A folder being divided.
 pub(super) struct Divide {
     /// The changes as last read, or why they couldn't be.
     pub changes: Option<Result<Rc<Changes>, String>>,
+    /// Each split file's syntax colours, before and after, by path.
+    colours: HashMap<PathBuf, Colours>,
     reading: Option<Task<()>>,
     /// Read again once the current read is done.
     reread: bool,
@@ -233,6 +247,7 @@ impl Workspace {
                 root.clone(),
                 Divide {
                     changes: None,
+                    colours: HashMap::new(),
                     reading: None,
                     reread: false,
                     plan,
@@ -271,12 +286,31 @@ impl Workspace {
         }
         let job = root.clone();
         state.reading = Some(cx.spawn(async move |this, cx| {
-            let read = cx.background_executor().spawn(async move { core::changes(&job) }).await;
+            let tab = syntax::tab_width();
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    let changes = core::changes(&job)?;
+                    // Coloured off the UI thread, as the turn diff is.
+                    let parsed: Vec<(PathBuf, Option<syntax::Parsed>, Option<syntax::Parsed>)> = changes
+                        .files
+                        .iter()
+                        .filter_map(|f| {
+                            let (old, new) = f.texts.as_ref()?;
+                            let name = f.path.to_string_lossy();
+                            Some((f.path.clone(), syntax::parse_text(&name, old, tab), syntax::parse_text(&name, new, tab)))
+                        })
+                        .collect();
+                    Ok::<_, String>((changes, parsed))
+                })
+                .await;
             let _ = this.update(cx, |s, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.reading = None;
                 match read {
-                    Ok(changes) => {
+                    Ok((changes, parsed)) => {
+                        let rc = |p: Option<syntax::Parsed>| p.map(|p| Rc::new(syntax::Highlights::from(p)));
+                        state.colours = parsed.into_iter().map(|(path, old, new)| (path, (rc(old), rc(new)))).collect();
                         state.dropped += state.plan.reconcile(&changes);
                         // Selected lines that are gone can't be moved.
                         let now: HashSet<&LineKey> = changes.keys().collect();
@@ -296,6 +330,12 @@ impl Workspace {
                 cx.notify();
             });
         }));
+    }
+
+    fn save_divide_width(&mut self) {
+        if std::mem::take(&mut self.divide_width_unsaved) {
+            let _ = self.settings.save();
+        }
     }
 
     fn divide_mut(&mut self, root: &Path) -> Option<&mut Divide> {
@@ -754,13 +794,46 @@ impl Workspace {
             self.divide_diff(colors, root, state, &changes, cx)
         };
         let root_key = root.to_path_buf();
+        // Drag the line between the columns to resize them; double-click it for the default.
+        let edge = div()
+            .id("divide-edge")
+            .flex_shrink_0()
+            .w(px(6.))
+            .ml(px(-3.))
+            .mr(px(-3.))
+            .h_full()
+            .cursor_col_resize()
+            .hover(|s| s.bg(rgb(colors.border)))
+            .on_drag(DivideEdge, |edge, _, _, cx| cx.new(|_| edge.clone()))
+            .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    s.settings.divide_groups_width = None;
+                    let _ = s.settings.save();
+                    cx.notify();
+                }
+            }));
         row()
+            .id("divide-tab")
             .size_full()
             .items_start()
+            .on_drag_move(cx.listener(|s, e: &DragMoveEvent<DivideEdge>, window, cx| {
+                // The groups' left edge stays put; the diff keeps room to read.
+                let max = (f32::from(e.bounds.size.width) - 280.).max(crate::settings::DIVIDE_GROUPS_MIN);
+                let w = f32::from(e.event.position.x - e.bounds.left()).clamp(crate::settings::DIVIDE_GROUPS_MIN, max).round();
+                let _ = window;
+                if s.settings.divide_groups_width != Some(w) {
+                    s.settings.divide_groups_width = Some(w);
+                    s.divide_width_unsaved = true;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.save_divide_width()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, _| s.save_divide_width()))
             .track_focus(&state.focus)
             .key_context("Divide")
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| s.divide_key(&root_key, e, window, cx)))
             .child(groups_panel)
+            .child(edge)
             .child(col().flex_1().min_w_0().h_full().children(self.divide_selection_bar(colors, root, state, cx)).child(body))
             .into_any_element()
     }
@@ -820,7 +893,7 @@ impl Workspace {
         let r = |root: &Path| root.to_path_buf();
         let mut panel = col()
             .id("divide-groups")
-            .w(px(320.))
+            .w(px(self.settings.divide_groups_width.unwrap_or(crate::settings::DIVIDE_GROUPS_WIDTH)))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -1096,7 +1169,7 @@ impl Workspace {
         if items.is_empty() {
             return col().flex_1().child(empty(colors, IconName::Inbox, "No lines in this group", "Select lines in all changes and press its number.")).into_any_element();
         }
-        let height = crate::theme::editor_line_height();
+        let height = crate::theme::editor_line_height().max(20.);
         let changes = changes.clone();
         let root = root.to_path_buf();
         uniform_list(
@@ -1123,13 +1196,27 @@ impl Workspace {
                             Item::File(f) => {
                                 let file = &changes.files[f];
                                 let picked = file.keys().all(|k| state.selected.contains(k));
+                                let full = file.path.to_string_lossy().into_owned();
+                                let (name, dir) = split_path(&full);
+                                // As the See diff tab heads each file.
                                 base.px_3()
                                     .gap_2()
                                     .bg(rgb(if picked { colors.selected } else { colors.panel }))
-                                    .border_t_1()
-                                    .border_color(rgb(colors.row_border))
-                                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(file.path.to_string_lossy().into_owned()))
-                                    .child(label(colors, format!("+{} -{}", file.adds, file.dels)))
+                                    .when(at > 0, |s| s.border_t_1())
+                                    .border_b_1()
+                                    .border_color(rgb(colors.border))
+                                    .hover(|s| s.bg(rgb(colors.hover)))
+                                    .child(
+                                        row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap_1()
+                                            .font_family(crate::theme::mono())
+                                            .text_size(px(crate::theme::mono_size()))
+                                            .child(div().flex_shrink_0().text_color(rgb(colors.text)).child(name.to_string()))
+                                            .child(div().min_w_0().truncate().text_color(rgb(colors.quiet)).child(dir.to_string())),
+                                    )
+                                    .child(stat(colors, file.adds as u32, file.dels as u32))
                                     .into_any_element()
                             }
                             Item::Hunk(f, h) => {
@@ -1140,13 +1227,17 @@ impl Workspace {
                                     Row::Removed { old, .. } => *old,
                                 });
                                 let picked = rows.iter().filter_map(Row::key).all(|k| state.selected.contains(k));
+                                // The quiet band the See diff tab draws between hunks; a click picks the hunk.
                                 base.px_3()
                                     .gap_2()
-                                    .text_size(px(crate::theme::scaled_ui(11.5)))
+                                    .bg(rgb(if picked { colors.selected } else { colors.chrome }))
+                                    .border_y_1()
+                                    .border_color(rgb(colors.row_border))
+                                    .text_size(px(crate::theme::scaled_ui(11.)))
                                     .text_color(rgb(colors.quiet))
-                                    .when(picked, |s| s.bg(rgb(colors.selected)))
-                                    .child(format!("@@ line {}", first.unwrap_or(1)))
-                                    .child(div().text_color(rgb(colors.muted)).child("· click to pick the hunk"))
+                                    .child(format!("line {}", first.unwrap_or(1)))
+                                    .child(div().flex_1())
+                                    .child(div().text_color(rgb(colors.muted)).child("click to pick the hunk"))
                                     .into_any_element()
                             }
                             Item::Whole(f) => {
@@ -1167,28 +1258,69 @@ impl Workspace {
                                     .into_any_element()
                             }
                             Item::Line(f, r) => {
-                                let row_data = &changes.files[f].rows[r];
-                                let (number, sign, text, fg) = match row_data {
-                                    Row::Context { new, text, .. } => (*new, ' ', text.clone(), colors.muted),
-                                    Row::Removed { old, text, .. } => (*old, '-', text.clone(), colors.red),
-                                    Row::Added { new, text, .. } => (*new, '+', text.clone(), colors.green),
+                                let file = &changes.files[f];
+                                let row_data = &file.rows[r];
+                                let (old_n, new_n, text, kind) = match row_data {
+                                    Row::Context { old, new, text } => (Some(*old), Some(*new), text, 0),
+                                    Row::Removed { old, text, .. } => (Some(*old), None, text, -1),
+                                    Row::Added { new, text, .. } => (None, Some(*new), text, 1),
                                 };
+                                let text = syntax::expand_tabs_to(text, syntax::tab_width());
+                                // Syntax colours from the side the line is on, as the See diff tab draws them.
+                                let colours = state.colours.get(&file.path);
+                                let side = match kind {
+                                    -1 => colours.and_then(|c| c.0.as_ref()).zip(old_n),
+                                    _ => colours.and_then(|c| c.1.as_ref()).zip(new_n),
+                                };
+                                let marks = side
+                                    .and_then(|(styles, n)| styles.line(colors.dark, (n as usize).saturating_sub(1)))
+                                    .filter(|marks| marks.iter().all(|(r, _)| r.end <= text.len() && text.is_char_boundary(r.end)))
+                                    .unwrap_or_default();
                                 let key = row_data.key();
                                 let group = key.and_then(group_of);
                                 let picked = key.is_some_and(|k| state.selected.contains(k));
-                                let bg = if picked {
-                                    Some(colors.selected)
-                                } else {
-                                    group.map(|g| tint(colors, group_color(colors, g), 0.14))
+                                let bg = match kind {
+                                    _ if picked => Some(colors.selected),
+                                    1 => Some(colors.green_tint),
+                                    -1 => Some(colors.red_tint),
+                                    _ => None,
                                 };
-                                base.font_family(crate::theme::mono())
-                                    .text_size(px(crate::theme::mono_size()))
+                                let bar = match kind {
+                                    1 => Some(colors.green),
+                                    -1 => Some(colors.red),
+                                    _ => None,
+                                };
+                                base.font_family(crate::theme::editor_family())
+                                    .text_size(px(crate::theme::editor_size()))
                                     .when_some(bg, |s, bg| s.bg(rgb(bg)))
                                     .when(key.is_none(), |s| s.cursor_default())
+                                    // The group the line is in: its colour down the edge and behind the number.
                                     .child(div().w(px(4.)).h_full().flex_shrink_0().when_some(group, |s, g| s.bg(rgb(group_color(colors, g)))))
-                                    .child(div().w(px(48.)).flex_shrink_0().pr_2().text_right().text_color(rgb(colors.quiet)).child(number.to_string()))
-                                    .child(div().w(px(14.)).flex_shrink_0().text_color(rgb(fg)).child(sign.to_string()))
-                                    .child(div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_color(rgb(if key.is_some() { colors.text } else { colors.muted })).child(text))
+                                    .child(div().w(px(3.)).h_full().flex_shrink_0().when_some(bar, |s, c| s.bg(rgb(c))))
+                                    .child(
+                                        div()
+                                            .w(px(52.))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .pr_3()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .when_some(group, |s, g| s.bg(rgb(tint(colors, group_color(colors, g), 0.22))))
+                                            .text_color(rgb(colors.quiet))
+                                            // Removed lines have no place in the new file, so no number.
+                                            .children(new_n.map(|n| n.to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .pl_2()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_color(rgb(colors.text))
+                                            .child(StyledText::new(SharedString::from(text)).with_highlights(marks)),
+                                    )
                                     .into_any_element()
                             }
                         }

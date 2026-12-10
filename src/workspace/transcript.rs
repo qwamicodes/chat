@@ -8,7 +8,7 @@ use crate::{
     icons::Glyph,
     model::{Ask, AskOutcome, Permission, Subagent, ToolCall},
 };
-use gpui_component::{Icon, IconName, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
+use gpui_component::{Icon, IconName, Sizable, button::{Button, ButtonVariants}, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
 
 /// How much of a tool's output an opened tool call shows: the end, where results are.
 const TOOL_OUTPUT_LINES: usize = 200;
@@ -343,7 +343,12 @@ impl Workspace {
             .when_some(message.at, |s, at| s.child(meta(colors, clock(at, now)).px_1()))
     }
 
-    pub(super) fn queued_block(&self, colors: Palette, n: usize, text: &SharedString) -> Div {
+    /// A message waiting for the turn to end, with ways to send it at once,
+    /// take it back to edit, or drop it. `stops`: sending now stops the turn,
+    /// as the agent can't take a message mid-turn.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queued_block(&self, colors: Palette, n: usize, thread: usize, queued: u64, text: &SharedString, stops: bool, cx: &mut Context<Self>) -> Div {
+        let action = |id: &'static str, glyph: Icon, tip: &'static str| Button::new((id, queued as usize)).xsmall().ghost().icon(glyph).tooltip(tip);
         col()
             .mt_2()
             .px_3()
@@ -353,7 +358,23 @@ impl Workspace {
             .border_1()
             .border_color(rgb(colors.border))
             .bg(rgb(colors.panel))
-            .child(div().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("Queued"))
+            .child(
+                row()
+                    .gap_1()
+                    .child(div().flex_1().text_size(px(crate::theme::scaled_ui(11.))).text_color(rgb(colors.quiet)).child("Queued"))
+                    .child(
+                        action("queued-send", IconName::ArrowUp.into(), if stops { "Send now: stops the running turn and sends this next" } else { "Send now, into the running turn" })
+                            .on_click(cx.listener(move |s, _, _, cx| s.send_queued_now(thread, queued, cx))),
+                    )
+                    .child(
+                        action("queued-edit", Glyph::Pencil.into(), "Edit: back into the message box")
+                            .on_click(cx.listener(move |s, _, window, cx| s.edit_queued(thread, queued, window, cx))),
+                    )
+                    .child(
+                        action("queued-remove", IconName::Close.into(), "Remove from the queue")
+                            .on_click(cx.listener(move |s, _, _, cx| s.remove_queued(thread, queued, cx))),
+                    ),
+            )
             .child(md::render(SharedString::from(format!("queued-{n}")), text, md::Breaks::Hard, colors, mono(), px(crate::theme::mono_size()), None, None))
     }
 

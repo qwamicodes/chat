@@ -545,10 +545,15 @@ pub struct Thread {
 }
 
 pub struct QueuedMessage {
+    /// Unique in the app, so a queued message can be found again to edit,
+    /// drop or send at once.
+    pub id: u64,
     pub shown: SharedString,
-    prompt: String,
+    pub prompt: String,
     steer: bool,
 }
+
+static NEXT_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A file's net change across a thread: its text before the first edit and after the last.
 pub struct Change {
@@ -680,9 +685,36 @@ impl Thread {
                 .is_some_and(|b| matches!(b, Block::Notice(n) if n == STOPPED || n == INTERRUPTED))
     }
 
-    pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) {
-        self.queued.push_back(QueuedMessage { shown: shown.into(), prompt, steer });
+    /// Send a message, or queue it while a turn runs. Returns its id, which
+    /// stays meaningful while it waits in `queued`.
+    pub fn submit(&mut self, shown: impl Into<SharedString>, prompt: String, steer: bool) -> u64 {
+        let id = NEXT_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.queued.push_back(QueuedMessage { id, shown: shown.into(), prompt, steer });
         self.advance_follow_ups();
+        id
+    }
+
+    /// Take a queued message out of the queue, unsent.
+    pub fn unqueue(&mut self, id: u64) -> Option<QueuedMessage> {
+        let at = self.queued.iter().position(|m| m.id == id)?;
+        self.queued.remove(at)
+    }
+
+    /// Send a queued message now, ahead of the rest: into the running turn
+    /// when the agent takes steering, else by stopping the turn so it starts
+    /// the next one. Returns whether it was queued.
+    pub fn send_queued_now(&mut self, id: u64) -> bool {
+        let Some(mut message) = self.unqueue(id) else { return false };
+        message.steer = true;
+        self.queued.push_front(message);
+        let can_steer = self.ready && self.supports_steering;
+        if self.state.busy() && !can_steer {
+            // The turn's end sends it, as it does any follow-up.
+            self.send(Command::Cancel);
+        } else {
+            self.advance_follow_ups();
+        }
+        true
     }
 
     fn advance_follow_ups(&mut self) {
@@ -1599,6 +1631,37 @@ mod tests {
             assert_eq!(said(&t), ["initial", "first", "second"]);
             assert!(t.queued.is_empty());
         }
+    }
+
+    #[test]
+    fn a_queued_message_can_be_dropped_or_sent_first() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.submit("initial", "initial".into(), false);
+        let a = t.submit("a", "a".into(), false);
+        let b = t.submit("b", "b".into(), false);
+        let c = t.submit("c", "c".into(), false);
+        assert_eq!(t.unqueue(b).map(|m| m.prompt), Some("b".into()));
+        assert!(t.unqueue(b).is_none());
+        // No steering here: sending now stops the turn, and its end sends c first.
+        assert!(t.send_queued_now(c));
+        assert_eq!(t.queued.front().map(|m| m.id), Some(c));
+        t.apply(Event::TurnEnded(Ok(Stop::Cancelled)));
+        assert_eq!(said(&t), ["initial", "c"]);
+        assert_eq!(t.queued.iter().map(|m| m.id).collect::<Vec<_>>(), [a]);
+    }
+
+    #[test]
+    fn a_queued_message_sent_now_steers_when_the_agent_can() {
+        let mut t = Thread::new(1, 0);
+        t.ready = true;
+        t.supports_steering = true;
+        t.submit("initial", "initial".into(), false);
+        let a = t.submit("a", "a".into(), false);
+        assert!(t.send_queued_now(a));
+        assert!(t.queued.is_empty());
+        assert_eq!(said(&t), ["initial", "a"]);
+        assert!(t.pending_steer.is_some());
     }
 
     #[test]

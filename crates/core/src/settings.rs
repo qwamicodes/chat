@@ -142,6 +142,9 @@ pub struct Settings {
     pub save_delay_ms: Option<u64>,
     /// The commit box's height, once dragged; unset means it grows with its text.
     pub commit_box_height: Option<f32>,
+    /// The groups column's width in Divide & commit, once dragged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divide_groups_width: Option<f32>,
     /// Whether missions (tiny games from the status bar) are offered; unset means they are.
     pub missions: Option<bool>,
     /// Whether an image's change shows before above after rather than beside it.
@@ -239,6 +242,9 @@ pub type Picks = Vec<(String, String)>;
 
 /// The commit box can't be dragged shorter than this.
 pub const COMMIT_BOX_MIN: f32 = 96.;
+/// The narrowest the Divide & commit groups column goes, and its width until dragged.
+pub const DIVIDE_GROUPS_MIN: f32 = 220.;
+pub const DIVIDE_GROUPS_WIDTH: f32 = 320.;
 
 /// Where settings live; `CHAT_CONFIG_DIR` overrides it, for trying things out.
 pub fn dir() -> Option<PathBuf> {
@@ -282,6 +288,7 @@ impl Settings {
         settings.mono_font_weight = settings.mono_font_weight.filter(|w| (100..=900).contains(w) && w % 100 == 0);
         settings.tab_width = settings.tab_width.filter(|width| (1..=8).contains(width));
         settings.commit_box_height = settings.commit_box_height.filter(|h| h.is_finite() && *h >= COMMIT_BOX_MIN);
+        settings.divide_groups_width = settings.divide_groups_width.filter(|w| w.is_finite() && *w >= DIVIDE_GROUPS_MIN);
         settings
     }
     pub fn save(&self) -> anyhow::Result<()> {

@@ -485,6 +485,8 @@ pub struct Workspace {
     divide_editing: Option<(PathBuf, u64)>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
+    /// What was typed for each message still queued, by its id, to edit it again.
+    queued_drafts: HashMap<u64, composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
     turn_revert_armed: Option<(String, String)>,
     /// Files being edited in turns' changes tabs, by start, end and path in
@@ -603,6 +605,7 @@ pub struct Workspace {
     /// The commit box was resized and the new height isn't saved yet; it is
     /// when the drag ends.
     commit_height_unsaved: bool,
+    divide_width_unsaved: bool,
     /// While a project is dragged along the rail: which one, and the gap it
     /// would drop into, counted as the index of the project below that gap.
     drop_slot: Option<(usize, usize)>,
@@ -871,6 +874,7 @@ impl Workspace {
             steer_override: None,
             plan_explains: HashMap::new(),
             refill_composer: None,
+            queued_drafts: HashMap::new(),
             turn_overlaps: HashMap::new(),
             prs: HashMap::new(),
             prs_asked: RefCell::default(),
@@ -932,6 +936,7 @@ impl Workspace {
             file_drop_probe: Rc::default(),
             limits: HashMap::new(),
             commit_height_unsaved: false,
+            divide_width_unsaved: false,
             window_active: window.is_window_active(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
@@ -2072,7 +2077,15 @@ impl Workspace {
             thread.title = title.lines().next().unwrap_or_default().to_string().into();
         }
         let id = thread.id;
-        thread.submit(shown, text, steer);
+        let queued = thread.submit(shown, text.clone(), steer);
+        // Still waiting: keep what was typed, chips and all, for an edit.
+        if thread.queued.iter().any(|m| m.id == queued) {
+            let draft = self.composer.read(cx).content().clone();
+            let typed = composer_view::replace_file_mentions(&draft, composer_view::Mentions::Paths);
+            self.queued_drafts.insert(queued, if typed.trim().is_empty() { composer::Draft::plain(&text) } else { draft });
+        }
+        let waiting: HashSet<u64> = self.projects.iter().flat_map(|p| &p.threads).flat_map(|t| t.queued.iter().map(|m| m.id)).collect();
+        self.queued_drafts.retain(|id, _| waiting.contains(id));
         self.retitle_for(id, &title, cx);
         self.sync_checkpoints(cx);
         self.quote_marks.retain(|m| m.thread != id);
@@ -2081,6 +2094,43 @@ impl Workspace {
         self.active = 0;
         self.follow = true;
         self.transcript.scroll_to_bottom();
+        self.save_soon(cx);
+        cx.notify();
+    }
+
+    /// Drop a queued message from thread `id`, unsent.
+    pub(super) fn remove_queued(&mut self, id: usize, queued: u64, cx: &mut Context<Self>) {
+        let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+        t.unqueue(queued);
+        self.queued_drafts.remove(&queued);
+        cx.notify();
+    }
+
+    /// Take a queued message back into the message box, to change and send again.
+    pub(super) fn edit_queued(&mut self, id: usize, queued: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = composer_view::replace_file_mentions(&self.composer.read(cx).content(), composer_view::Mentions::Paths);
+        if !typed.trim().is_empty() {
+            self.show_toast("Send or clear what's typed first", Some("The queued message goes back into the message box to edit.".into()), None, cx);
+            return;
+        }
+        let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+        let Some(message) = t.unqueue(queued) else { return };
+        let draft = self.queued_drafts.remove(&queued).unwrap_or_else(|| composer::Draft::plain(&message.prompt));
+        self.composer.update(cx, |s, cx| {
+            s.set_content(draft, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Send a queued message now: into the running turn, or by stopping it.
+    pub(super) fn send_queued_now(&mut self, id: usize, queued: u64, cx: &mut Context<Self>) {
+        let Some(t) = self.projects.iter_mut().flat_map(|p| &mut p.threads).find(|t| t.id == id) else { return };
+        t.send_queued_now(queued);
+        if !t.queued.iter().any(|m| m.id == queued) {
+            self.queued_drafts.remove(&queued);
+        }
+        self.follow = true;
         self.save_soon(cx);
         cx.notify();
     }
