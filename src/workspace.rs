@@ -487,6 +487,8 @@ pub struct Workspace {
     refill_composer: Option<composer::Draft>,
     /// Tabs of every staged (true) or unstaged change, by their two checkpoints.
     section_diffs: HashMap<(String, String), bool>,
+    /// A Divide & commit group to open once a frame has the window.
+    divide_open_pending: Option<(PathBuf, Option<u64>)>,
     /// What was typed for each message still queued, by its id, to edit it again.
     queued_drafts: HashMap<u64, composer::Draft>,
     /// The turn whose Revert a first click armed; a second click reverts it.
@@ -877,6 +879,7 @@ impl Workspace {
             plan_explains: HashMap::new(),
             refill_composer: None,
             section_diffs: HashMap::new(),
+            divide_open_pending: None,
             queued_drafts: HashMap::new(),
             turn_overlaps: HashMap::new(),
             prs: HashMap::new(),
@@ -2770,6 +2773,9 @@ impl Render for Workspace {
                     s.focus(window, cx);
                 }
             });
+        }
+        if let Some((root, group)) = self.divide_open_pending.take() {
+            self.divide_open_group(&root, group, window, cx);
         }
         if let Some(draft) = self.refill_composer.take() {
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));

@@ -48,6 +48,9 @@ pub(super) struct Divide {
     /// The group a ⇧-click picks from, by place.
     group_anchor: Option<usize>,
     suggesting: Option<Task<()>>,
+    /// Ask the agent for groups once the changes are read: set on opening
+    /// while no group has a message yet.
+    suggest_after_read: bool,
     writing: HashMap<u64, Task<()>>,
     breaking: HashMap<u64, Task<()>>,
     committing: bool,
@@ -258,6 +261,7 @@ impl Workspace {
                     picked: BTreeSet::new(),
                     group_anchor: None,
                     suggesting: None,
+                    suggest_after_read: false,
                     writing: HashMap::new(),
                     breaking: HashMap::new(),
                     committing: false,
@@ -265,6 +269,13 @@ impl Workspace {
                     list: UniformListScrollHandle::new(),
                 },
             );
+        }
+        // Nothing named yet: start with the agent's groups.
+        if let Some(state) = self.divides.get_mut(&root)
+            && state.suggesting.is_none()
+            && state.plan.groups.iter().all(|g| g.message.trim().is_empty())
+        {
+            state.suggest_after_read = true;
         }
         self.read_divide(root.clone(), cx);
         self.open(TabKind::Divide(root), cx);
@@ -324,8 +335,12 @@ impl Workspace {
                     }
                     Err(error) => state.changes = Some(Err(error)),
                 }
+                let suggest = !state.reread && std::mem::take(&mut state.suggest_after_read)
+                    && state.changes.as_ref().is_some_and(|c| c.as_ref().is_ok_and(|c| !c.files.is_empty()));
                 if std::mem::take(&mut state.reread) {
                     s.read_divide(root, cx);
+                } else if suggest {
+                    s.divide_suggest(&root, cx);
                 }
                 cx.notify();
             });
@@ -374,7 +389,7 @@ impl Workspace {
     }
 
     /// Show group `id` alone and edit its message; `None` shows everything.
-    fn divide_open_group(&mut self, root: &Path, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn divide_open_group(&mut self, root: &Path, id: Option<u64>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.divide_mut(root) else { return };
         state.open = id;
         state.anchor = None;
@@ -406,7 +421,7 @@ impl Workspace {
     }
 
     /// Have the agent propose groups for every change, replacing the ones there.
-    fn divide_suggest(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn divide_suggest(&mut self, root: &Path, cx: &mut Context<Self>) {
         let Some(state) = self.divides.get_mut(root) else { return };
         if state.suggesting.take().is_some() {
             cx.notify();
@@ -416,11 +431,11 @@ impl Workspace {
         let Some(spec) = self.settings.agents.get(self.settings.agent).cloned() else { return };
         let rules = self.settings.commit_instructions_text();
         let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
-        let task = cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let (text, numbered, by_file) = digest(&changes, None);
             let prompt = suggest_prompt(&text, rules.as_deref(), by_file);
             let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
-            let _ = this.update_in(cx, |s, window, cx| {
+            let _ = this.update(cx, |s, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.suggesting = None;
                 let groups = reply.as_deref().ok().and_then(read_groups);
@@ -443,7 +458,8 @@ impl Workspace {
                 let first = state.plan.groups.first().map(|g| g.id);
                 let note = if by_file { Some("There were too many lines to split, so whole files were grouped.".into()) } else { None };
                 s.show_notice(super::toast::ToastKind::Success, "Groups suggested", note, None, cx);
-                s.divide_open_group(&root, first, window, cx);
+                // Opened on the next frame, which has the window the message box needs.
+                s.divide_open_pending = Some((root.clone(), first));
                 s.divide_changed(&root, cx);
             });
         });
@@ -916,7 +932,7 @@ impl Workspace {
                         .loading(suggesting)
                         .label(if suggesting { "Suggesting…" } else { "Suggest groups" })
                         .tooltip("Have the agent group every change and write the messages. Replaces the groups here.")
-                        .on_click(cx.listener(move |s, _, window, cx| s.divide_suggest(&sr, window, cx))),
+                        .on_click(cx.listener(move |s, _, _, cx| s.divide_suggest(&sr, cx))),
                 ),
         );
         if state.dropped > 0 {
