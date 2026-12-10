@@ -267,6 +267,18 @@ impl Workspace {
         }
         self.git_busy = true;
         self.turn_staging = Some(key(&origin));
+        // Staging one file read part-way down: once it folds, the next file
+        // starts at the top, rather than wherever the old offset now lands.
+        let follow = match (unstage, files.as_slice()) {
+            (false, [file]) => match self.turn_files(&origin, cx) {
+                Some(Ok(all)) => all.iter().position(|(p, _)| p == file).filter(|&i| {
+                    let top = self.turn_scroll.bounds().top() - self.turn_scroll.offset().y;
+                    self.turn_scroll.bounds_for_item(i).is_some_and(|b| b.top() < top - px(1.))
+                }).map(|i| if i + 1 < all.len() { i + 1 } else { i }),
+                _ => None,
+            },
+            _ => None,
+        };
         cx.notify();
         let what = if unstage { "Unstage turn" } else { "Stage turn" };
         cx.spawn(async move |this, cx| {
@@ -281,7 +293,13 @@ impl Workspace {
                 s.turn_staging = None;
                 s.git_revision += 1;
                 match result {
-                    Ok(outcome) => s.staged_turn(&origin, &c, unstage, outcome, cx),
+                    Ok(outcome) => {
+                        let folded = !outcome.done.is_empty();
+                        s.staged_turn(&origin, &c, unstage, outcome, cx);
+                        if let Some(at) = follow.filter(|_| folded) {
+                            s.turn_scroll.scroll_to_top_of_item(at);
+                        }
+                    }
                     Err(error) => s.git_failed(root, what, error, cx),
                 }
                 s.git_diffs.clear();
