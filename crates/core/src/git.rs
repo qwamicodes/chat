@@ -1316,6 +1316,30 @@ pub fn checkpoint(dir: &Path) -> Result<(PathBuf, String), String> {
     Ok((root, commit))
 }
 
+/// Snapshot the index of the checkout `dir` is in, as a checkpoint commit:
+/// the staged side of its changes. HEAD's own commit stands for the side
+/// before them (an empty tree before the first commit).
+pub fn index_checkpoint(dir: &Path) -> Result<(PathBuf, String, String), String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let tree = String::from_utf8_lossy(&run(&root, &["write-tree"])?).trim().to_owned();
+    let commit = checked(
+        command(&root)
+            .env("GIT_AUTHOR_NAME", "chat")
+            .env("GIT_AUTHOR_EMAIL", "chat@localhost")
+            .env("GIT_COMMITTER_NAME", "chat")
+            .env("GIT_COMMITTER_EMAIL", "chat@localhost")
+            .args(["commit-tree", &tree, "-m", "chat index checkpoint"])
+            .output(),
+    )?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_owned();
+    run(&root, &["update-ref", &format!("{CHECKPOINT_REFS}{commit}"), &commit])?;
+    let head = run(&root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .map(|h| String::from_utf8_lossy(&h).trim().to_owned())
+        .unwrap_or_else(|_| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned());
+    Ok((root, head, commit))
+}
+
 /// Let go of checkpoints, once nothing shows them: their refs go, and Git
 /// collects the commits in time.
 pub fn drop_checkpoints(root: &Path, commits: &[String]) {
