@@ -134,7 +134,7 @@ impl Workspace {
         // based in too gets its own place, so the two don't mix.
         let shared = self.projects.iter().any(|p| p.path.as_ref() == Some(&path));
         let key = shared.then(|| format!("{}#{}", path.display(), crate::model::now_ms()));
-        let mut project = Project::open(crate::settings::ProjectEntry { path, name, folders, key });
+        let mut project = Project::open(crate::settings::ProjectEntry { path, name, folders, key, icon: None });
         // A folder added back keeps the threads it had.
         if let Some(store) = &self.store {
             project.threads = store.load(&project, &self.settings.agents, self.settings.agent, &mut self.next_thread);

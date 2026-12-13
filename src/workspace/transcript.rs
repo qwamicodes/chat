@@ -318,7 +318,8 @@ fn image_line(line: &str) -> Option<std::path::PathBuf> {
 
 impl Workspace {
     /// What you sent, rendered as Markdown with mentions as chips, as it looked when typed.
-    fn user_block(&self, colors: Palette, thread: usize, block: usize, message: &crate::model::Message, now: chrono::DateTime<chrono::Local>, on_link: &md::OnLink) -> Div {
+    #[allow(clippy::too_many_arguments)]
+    fn user_block(&self, colors: Palette, thread: usize, block: usize, message: &crate::model::Message, now: chrono::DateTime<chrono::Local>, on_link: &md::OnLink, cx: &mut Context<Self>) -> Div {
         let bubble = div()
             .px_3()
             .py(px(9.))
@@ -339,8 +340,45 @@ impl Workspace {
         col()
             .mt_2()
             .gap_1()
+            .when_some(self.sender_row(colors, thread, block, &message.from, cx), |s, from| s.child(from))
             .child(bubble)
             .when_some(message.at, |s, at| s.child(meta(colors, clock(at, now)).px_1()))
+    }
+
+    /// Who sent a message the person didn't: another thread, with a way back
+    /// to it, or Chat itself (a hand-off's results).
+    fn sender_row(&self, colors: Palette, thread: usize, block: usize, from: &crate::model::Sender, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        use crate::model::Sender;
+        let line = row()
+            .id(SharedString::from(format!("from-{thread}-{block}")))
+            .debug_selector(|| "from-thread".into())
+            .px_1()
+            .gap(px(6.))
+            .text_size(px(crate::theme::scaled_ui(12.)))
+            .text_color(rgb(colors.quiet));
+        match from {
+            Sender::Person => None,
+            Sender::Chat => Some(line.child("From Chat: your hand-offs' results")),
+            Sender::Thread { id, title } => {
+                let row_id = *id;
+                Some(
+                    line.child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(format!("From thread \u{201c}{title}\u{201d}")))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("open-sender-{thread}-{block}")))
+                                .debug_selector(|| "open-sender".into())
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .text_color(rgb(colors.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(colors.hover)).text_color(rgb(colors.text)))
+                                .on_click(cx.listener(move |s, _, _, cx| s.open_thread_row(row_id, cx)))
+                                .child("Open thread"),
+                        ),
+                )
+            }
+        }
     }
 
     /// A message waiting for the turn to end, with ways to send it at once,
@@ -894,7 +932,7 @@ impl Workspace {
     }
 
     /// The agent asking before it acts: the question and one button per answer.
-    fn permission_block(&self, colors: Palette, permission: &Permission, cx: &mut Context<Self>) -> Div {
+    fn permission_block(&self, colors: Palette, scope: usize, permission: &Permission, cx: &mut Context<Self>) -> Div {
         let id = permission.id;
         let mut actions = row().gap_2();
         for (i, Answer { id: answer, name, allow }) in permission.answers.iter().enumerate() {
@@ -902,6 +940,7 @@ impl Workspace {
             actions = actions.child(
                 row()
                     .id(SharedString::from(format!("answer-{id}-{i}")))
+                    .when(allow && i == 0, |s| s.debug_selector(move || format!("permission-allow-{scope}")))
                     .h(px(26.))
                     .px(px(10.))
                     .rounded(px(5.))
@@ -919,7 +958,7 @@ impl Workspace {
                         }
                     })
                     .child(name.clone())
-                    .on_click(cx.listener(move |s, _, _, cx| s.answer(id, Some((answer.clone(), name.clone())), cx))),
+                    .on_click(cx.listener(move |s, _, _, cx| s.answer(scope, id, Some((answer.clone(), name.clone())), cx))),
             );
         }
         let waiting = permission.chosen.is_none();
@@ -1042,7 +1081,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
                                     s.ask_focus.focus(window);
-                                    s.pick(id, field.clone(), value.clone(), cx)
+                                    s.pick(thread, id, field.clone(), value.clone(), cx)
                                 })),
                         );
                     }
@@ -1071,7 +1110,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |s, _, window, cx| {
                                     s.ask_cursor = Some((thread, id, qi, n));
                                     s.ask_focus.focus(window);
-                                    s.pick(id, field.clone(), value.into(), cx)
+                                    s.pick(thread, id, field.clone(), value.into(), cx)
                                 })),
                         );
                     }
@@ -1117,8 +1156,8 @@ impl Workspace {
             row()
                 .pl(px(22.))
                 .gap_2()
-                .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(id, false, cx))))
-                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(id, true, cx))))
+                .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, false, cx))))
+                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, true, cx))))
                 .when(keyed, |s| {
                     s.child(div().flex_1()).child(label(colors, "↑↓ choose · Space pick · Tab next · ⌘↩ send · Esc skip").text_color(rgb(colors.quiet)))
                 }),
@@ -1192,7 +1231,7 @@ impl Workspace {
             Row::Block(i) => i,
         };
         match &blocks[i] {
-            Block::User(message) => self.user_block(colors, scope, i, message, now, on_link),
+            Block::User(message) => self.user_block(colors, scope, i, message, now, on_link, cx),
             Block::TurnEnded { at, worked_ms, changes } => {
                 let ended = row().h(px(22.)).child(meta(colors, format!("Worked for {} · {}", duration(*worked_ms), clock(*at, now))));
                 // What the turn changed, when its checkpoints say.
@@ -1213,7 +1252,7 @@ impl Workspace {
             )),
             Block::Thought(text) => self.thought_block(colors, scope, i, text, cx),
             Block::Tool(tool) => self.tool_block(window, colors, scope, i, tool, cx),
-            Block::Permission(permission) => self.permission_block(colors, permission, cx),
+            Block::Permission(permission) => self.permission_block(colors, scope, permission, cx),
             Block::Ask(ask) => self.ask_block(window, colors, scope, ask, cx),
             Block::Notice(text) => row()
                 .items_start()

@@ -30,7 +30,7 @@ fn keep(kind: &TabKind) -> Option<LastTab> {
             LastTab::TurnDiff { root: root.clone(), start: start.clone(), end: end.clone(), path: path.clone() }
         }
         TabKind::Plan => LastTab::Plan,
-        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::CommitMessage | TabKind::CommitDiff(..) | TabKind::Subagent(_) => return None,
+        TabKind::Chat | TabKind::ServerLog(..) | TabKind::GitOutput(_) | TabKind::Browser(_) | TabKind::CommitMessage | TabKind::CommitDiff(..) | TabKind::Subagent(_) | TabKind::Thread(_) | TabKind::Search => return None,
     })
 }
 

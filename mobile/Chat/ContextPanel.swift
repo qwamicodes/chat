@@ -41,7 +41,7 @@ struct ContextPanel: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .background(Color(.systemGroupedBackground))
+        .background(Theme.well)
     }
 
     // MARK: Context
@@ -131,7 +131,7 @@ struct ContextPanel: View {
             .foregroundStyle(Theme.muted)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
     }
 
     @ViewBuilder
@@ -194,7 +194,7 @@ struct ContextPanel: View {
         ForEach(list, id: \.path) { file in
             row {
                 Text(file.status == "?" ? "U" : file.status)
-                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .font(Theme.mono.bold())
                     .foregroundStyle(statusColor(file.status))
             } label: {
                 PathLabel(path: file.path)
@@ -224,7 +224,7 @@ struct ContextPanel: View {
             .padding(.bottom, 6)
             .padding(.leading, 4)
             VStack(alignment: .leading, spacing: 0) { content() }
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
         }
     }
 
@@ -289,6 +289,6 @@ struct Stat: View {
             if adds > 0 { Text("+\(adds)").foregroundStyle(Theme.green) }
             if dels > 0 { Text("−\(dels)").foregroundStyle(Theme.red) }
         }
-        .font(.system(size: 12, design: .monospaced))
+        .font(Theme.mono)
     }
 }

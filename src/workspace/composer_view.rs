@@ -51,7 +51,12 @@ pub(super) fn replace_file_mentions(draft: &super::composer::Draft, mode: Mentio
     draft.render(|mention| match mode {
         Mentions::Names => mention.label.clone(),
         Mentions::Paths => mention.sent.clone(),
-        Mentions::Chips => format!("[{}](<chip:{}|{}>)", escape_markdown(&mention.label), mention.icon, mention.reference.replace(['<', '>', '\n'], "")),
+        Mentions::Chips => format!(
+            "[{}](<chip:{}|{}>)",
+            escape_markdown(&mention.label),
+            chat_widgets::mention::chip_icon(&mention.icon, mention.image.as_deref()),
+            mention.reference.replace(['<', '>', '\n'], "")
+        ),
     })
 }
 
