@@ -1734,8 +1734,12 @@ impl Workspace {
                     .label(text)
                     .tooltip(tip)
                     .disabled(busy)
-                    .on_click(cx.listener(move |s, _, _, cx| s.git_operation(operation.clone(), cx)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.git_operation(operation.clone(), cx)
+                    }))
             };
+            let shown = if stash.message.is_empty() { "Stashed changes".to_string() } else { stash.message.clone() };
             section = section.child(
                 row()
                     .id(("stash", index))
@@ -1747,7 +1751,10 @@ impl Workspace {
                     .gap_2()
                     .rounded(px(5.))
                     .hover(|s| s.bg(rgb(colors.hover)))
+                    .cursor_pointer()
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    // Its changes, in a tab to read.
+                    .on_click(cx.listener(move |s, _, _, cx| s.open_stash_diff(index, shown.clone(), cx)))
                     .child(
                         line_with_detail(
                             if stash.message.is_empty() { "Stashed changes".to_string() } else { stash.message.clone() },
@@ -1779,6 +1786,7 @@ impl Workspace {
                                     .tooltip(if armed { "Click again to delete this stash for good" } else { "Delete this stash" })
                                     .disabled(busy)
                                     .on_click(cx.listener(move |s, _, _, cx| {
+                                        cx.stop_propagation();
                                         if s.stash_drop_armed == Some(index) {
                                             s.git_operation(Operation::StashDrop(index), cx);
                                         } else {
@@ -2648,8 +2656,9 @@ impl Workspace {
                 Ok((root, start, end)) => {
                     let kind = TabKind::TurnDiff { root, start: start.clone(), end: end.clone(), path: None };
                     // One such tab per side: an older one shows the new changes instead.
-                    let older = s.tabs.iter().position(|t| matches!(&t.kind, TabKind::TurnDiff { start, end, path: None, .. } if s.section_diffs.get(&(start.clone(), end.clone())) == Some(&staged)));
-                    s.section_diffs.insert((start, end), staged);
+                    let what = if staged { SectionDiff::Staged } else { SectionDiff::Unstaged };
+                    let older = s.tabs.iter().position(|t| matches!(&t.kind, TabKind::TurnDiff { start, end, path: None, .. } if s.section_diffs.get(&(start.clone(), end.clone())) == Some(&what)));
+                    s.section_diffs.insert((start, end), what);
                     match older {
                         Some(at) => {
                             s.tabs[at].kind = kind;
@@ -2661,6 +2670,23 @@ impl Workspace {
                     }
                 }
                 Err(error) => s.show_toast("Couldn't show the changes", Some(error.into()), None, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A stash's changes in one tab, read only: from the commit it was made
+    /// on to what it saved of the files.
+    pub(super) fn open_stash_diff(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+        let Some(dir) = self.git_snapshot().map(|s| s.root.clone()) else { return };
+        cx.spawn(async move |this, cx| {
+            let sides = cx.background_executor().spawn(async move { git::stash_sides(&dir, index) }).await;
+            let _ = this.update(cx, |s, cx| match sides {
+                Ok((root, base, stash)) => {
+                    s.section_diffs.insert((base.clone(), stash.clone()), SectionDiff::Stash(message));
+                    s.open(TabKind::TurnDiff { root, start: base, end: stash, path: None }, cx);
+                }
+                Err(error) => s.show_toast("Couldn't show the stash", Some(error.into()), None, cx),
             });
         })
         .detach();

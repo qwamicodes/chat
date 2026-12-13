@@ -96,7 +96,18 @@ impl Workspace {
             return;
         }
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-        self.refill_composer = Some(composer::Draft::plain(&combined(&texts)));
+        // After whatever is typed already, never in its place.
+        let notes = combined(&texts);
+        self.composer.update(cx, |c, cx| {
+            let end = c.content().text.len();
+            let gap = match c.content().text.as_str() {
+                "" => "",
+                typed if typed.ends_with("\n\n") => "",
+                typed if typed.ends_with('\n') => "\n",
+                _ => "\n\n",
+            };
+            c.replace(end..end, composer::Draft::plain(&format!("{gap}{notes}")), cx);
+        });
         self.active = 0;
         cx.notify();
     }

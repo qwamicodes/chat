@@ -1340,6 +1340,17 @@ pub fn index_checkpoint(dir: &Path) -> Result<(PathBuf, String, String), String>
     Ok((root, head, commit))
 }
 
+/// A stash's two sides: the commit it was made on and the stash commit (its
+/// files as saved), resolved now as `stash@{n}` shifts when others go.
+pub fn stash_sides(dir: &Path, index: usize) -> Result<(PathBuf, String, String), String> {
+    let top = run(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = path(top.trim_ascii_end());
+    let resolve = |spec: String| run(&root, &["rev-parse", "--verify", "-q", &spec]).map(|h| String::from_utf8_lossy(&h).trim().to_owned());
+    let stash = resolve(format!("stash@{{{index}}}"))?;
+    let base = resolve(format!("{stash}^1"))?;
+    Ok((root, base, stash))
+}
+
 /// Let go of checkpoints, once nothing shows them: their refs go, and Git
 /// collects the commits in time.
 pub fn drop_checkpoints(root: &Path, commits: &[String]) {

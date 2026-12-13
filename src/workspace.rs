@@ -150,6 +150,15 @@ actions!(
     ]
 );
 
+/// What a turn-style changes tab shows when it isn't a turn.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum SectionDiff {
+    Staged,
+    Unstaged,
+    /// A stash's changes, by its message; read only.
+    Stash(String),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TabKind {
     Chat,
@@ -528,8 +537,9 @@ pub struct Workspace {
     divide_editing: Option<(PathBuf, u64)>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
-    /// Tabs of every staged (true) or unstaged change, by their two checkpoints.
-    section_diffs: HashMap<(String, String), bool>,
+    /// Tabs of changes that aren't a turn's, by their two sides: every staged
+    /// or unstaged change, or a stash's.
+    section_diffs: HashMap<(String, String), SectionDiff>,
     /// A Divide & commit group to open once a frame has the window.
     divide_open_pending: Option<(PathBuf, Option<u64>)>,
     /// What was typed for each message still queued, by its id, to edit it again.

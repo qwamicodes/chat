@@ -1375,8 +1375,9 @@ impl Workspace {
                 (name.to_string(), "Turn".to_string())
             }
             TabKind::TurnDiff { start, end, path: None, .. } => match self.section_diffs.get(&(start.clone(), end.clone())) {
-                Some(true) => ("Staged changes".to_string(), String::new()),
-                Some(false) => ("Unstaged changes".to_string(), String::new()),
+                Some(SectionDiff::Staged) => ("Staged changes".to_string(), String::new()),
+                Some(SectionDiff::Unstaged) => ("Unstaged changes".to_string(), String::new()),
+                Some(SectionDiff::Stash(_)) => ("Stash".to_string(), String::new()),
                 None => ("Turn changes".to_string(), String::new()),
             },
             TabKind::Plan => ("Plan".to_string(), String::new()),
@@ -1420,8 +1421,9 @@ impl Workspace {
                     TabKind::Divide(root) => format!("Divide & commit · {}", full(root)),
                     TabKind::TurnDiff { root, path: Some(path), .. } => format!("One turn's changes · {}", full(&root.join(path))),
                     TabKind::TurnDiff { root, start, end, path: None } => match self.section_diffs.get(&(start.clone(), end.clone())) {
-                        Some(true) => format!("Every staged change · {}", full(root)),
-                        Some(false) => format!("Every unstaged change · {}", full(root)),
+                        Some(SectionDiff::Staged) => format!("Every staged change · {}", full(root)),
+                        Some(SectionDiff::Unstaged) => format!("Every unstaged change · {}", full(root)),
+                        Some(SectionDiff::Stash(message)) => format!("Stash: {message} · {}", full(root)),
                         None => format!("Everything one turn changed · {}", full(root)),
                     },
                     TabKind::Plan => "This thread's plan".to_string(),

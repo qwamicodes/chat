@@ -257,6 +257,11 @@ impl Workspace {
     /// left alone, and the smallest run of turns that would take them is
     /// looked for, to offer under each in the review. `origin` is the turn the
     /// review shows, when `c` is a wider run picked to get past an overlap.
+    /// Changes shown only to read: a stash's.
+    fn read_only_changes(&self, c: &TurnChanges) -> bool {
+        matches!(self.section_diffs.get(&(c.start.clone(), c.end.clone())), Some(SectionDiff::Stash(_)))
+    }
+
     fn stage_turn(&mut self, c: TurnChanges, unstage: bool, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.stage_turn_from(c.clone(), c, unstage, files, cx)
     }
@@ -524,6 +529,8 @@ impl Workspace {
         let staged = stage == Some(git::TurnStage::Staged);
         let open = !self.turn_folded.contains(&(k.0.clone(), k.1.clone(), path.to_owned()));
         let tag = if sticky { "sticky" } else { "file" };
+        // A stash's changes are only to read: nothing to stage or edit.
+        let readonly = self.read_only_changes(c);
         // Ticked: this turn's change to the file is staged, as in the Changes page.
         let checkbox = {
             let (c, path) = (c.clone(), path.to_owned());
@@ -570,7 +577,7 @@ impl Workspace {
             .border_color(rgb(colors.border))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(colors.hover)))
-            .child(checkbox)
+            .when(!readonly, |s| s.child(checkbox))
             .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)).flex_shrink_0().text_color(rgb(colors.muted)))
             .child(
                 row().flex_1().min_w_0().child(
@@ -594,7 +601,7 @@ impl Workspace {
             .children(counts.map(|(a, d)| stat(colors, a, d)))
             .when(stage == Some(git::TurnStage::Unclear), |s| s.child(pill("Partly staged", colors.amber, colors.hover)))
             // Edit it here, in place of its diff.
-            .child({
+            .when(!readonly, |s| s.child({
                 let (c, path) = (c.clone(), path.to_owned());
                 let editing = self.turn_editing.contains_key(&(k.0.clone(), k.1.clone(), path.clone()));
                 Button::new((SharedString::from(format!("turn-{tag}-edit")), n))
@@ -606,7 +613,7 @@ impl Workspace {
                         cx.stop_propagation();
                         s.toggle_turn_edit(&c, &path, cx);
                     }))
-            })
+            }))
             // The file itself, at the first of this turn's changes.
             .child({
                 let (c, path) = (c.clone(), path.to_owned());
@@ -810,7 +817,7 @@ impl Workspace {
                     .gap_3()
                     .font_family(crate::theme::ui_font())
                     .child(stat(colors, adds, dels))
-                    .child({
+                    .when(!self.read_only_changes(&c), |s| s.child({
                         // Every file: ticked when all of it is staged.
                         let all = !paths.is_empty() && paths.iter().all(|p| stages.get(p) == Some(&git::TurnStage::Staged));
                         let c = c.clone();
@@ -821,7 +828,7 @@ impl Workspace {
                             .child(super::git_panel::tick(colors, "turn-all-tick-box", all, !busy))
                             .child(div().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child("All files"))
                             .when(!busy, |s| s.on_click(cx.listener(move |s, _, _, cx| s.stage_turn(c.clone(), all, Vec::new(), cx))))
-                    })
+                    }))
                     .child(
                         Button::new("turn-fold-all")
                             .xsmall()
