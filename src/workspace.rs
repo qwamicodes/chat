@@ -423,7 +423,7 @@ pub struct Workspace {
     /// Chat's own repository, when it's one of the projects, whether a build
     /// of it is being installed, and whether one is installed and waiting on
     /// running turns to restart into.
-    own_repo: Option<PathBuf>,
+    own_repo: Option<self_update::OwnRepo>,
     /// How far that repository has moved past this build, and whether that's being worked out.
     update: self_update::Update,
     update_checking: bool,

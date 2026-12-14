@@ -5,19 +5,47 @@ use crate::git;
 use gpui_component::IconName;
 use std::process::{Command, Stdio};
 
-/// Chat's own repository, as its `origin` remote names it (SSH or HTTPS).
-const ORIGINS: &[&str] = &["github.com:blackmann/chat", "github.com/blackmann/chat"];
+/// Chat's own repository, as a remote's URL ends (SSH, HTTPS, or an SSH
+/// host alias such as `git@personal:blackmann/chat`).
+const CHAT_REPO: &str = "blackmann/chat";
 
-/// Whether `folder` is a checkout of Chat itself.
-fn is_own_repo(folder: &Path) -> bool {
-    let Ok(out) = Command::new("git").arg("-C").arg(folder).args(["remote", "get-url", "origin"]).output() else { return false };
+/// A remote's URL, without a trailing slash or `.git`.
+fn remote_url(folder: &Path, remote: &str) -> Option<String> {
+    let out = Command::new("git").arg("-C").arg(folder).args(["remote", "get-url", remote]).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
-        return false;
+        return None;
     }
-    let url = String::from_utf8_lossy(&out.stdout);
-    let url = url.trim().trim_end_matches('/');
-    let url = url.strip_suffix(".git").unwrap_or(url);
-    ORIGINS.iter().any(|o| url.ends_with(o)) && folder.join("scripts/install-app.sh").is_file()
+    let url = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
+    Some(url.strip_suffix(".git").map(str::to_string).unwrap_or(url))
+}
+
+/// Whether `url` names Chat's own repository.
+fn is_chat_url(url: &str) -> bool {
+    url.strip_suffix(CHAT_REPO).is_some_and(|rest| rest.ends_with(':') || rest.ends_with('/'))
+}
+
+/// How a checkout of Chat is set up: straight from Chat's repository, or a
+/// fork that takes Chat's changes from another remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OwnRepo {
+    pub(super) path: PathBuf,
+    /// The remote that is Chat's repository, when `origin` is a fork: its
+    /// `main` is merged in before each build.
+    pub(super) chat_remote: Option<String>,
+}
+
+/// Whether `folder` is a checkout of Chat itself, or of a fork of it.
+fn own_repo(folder: &Path) -> Option<OwnRepo> {
+    if !folder.join("scripts/install-app.sh").is_file() {
+        return None;
+    }
+    if remote_url(folder, "origin").is_some_and(|u| is_chat_url(&u)) {
+        return Some(OwnRepo { path: folder.to_path_buf(), chat_remote: None });
+    }
+    let out = Command::new("git").arg("-C").arg(folder).arg("remote").stderr(Stdio::null()).output().ok()?;
+    let remotes = String::from_utf8_lossy(&out.stdout).to_string();
+    let chat = remotes.lines().map(str::trim).find(|r| remote_url(folder, r).is_some_and(|u| is_chat_url(&u)))?;
+    Some(OwnRepo { path: folder.to_path_buf(), chat_remote: Some(chat.to_string()) })
 }
 
 /// Where the install script puts the app, as it decides it.
@@ -29,11 +57,13 @@ fn installed_app() -> PathBuf {
 const BUILT_FROM: &str = env!("CHAT_COMMIT");
 
 /// How far Chat's repository has moved past this build: commits checked out
-/// since it was made, and commits a fetch found on the remote not yet pulled.
+/// since it was made, commits a fetch found on the remote not yet pulled,
+/// and, in a fork, Chat's own commits not yet merged in.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct Update {
     pub(super) new: usize,
     pub(super) upstream: usize,
+    pub(super) chat: usize,
 }
 
 /// Count the commits `range` covers, if Git can.
@@ -43,10 +73,12 @@ fn count(repo: &Path, range: &str) -> Option<usize> {
 }
 
 /// Where `repo` stands against this build.
-fn update_in(repo: &Path) -> Update {
+fn update_in(repo: &OwnRepo) -> Update {
+    let chat = repo.chat_remote.as_ref().and_then(|r| count(&repo.path, &format!("HEAD..{r}/main"))).unwrap_or(0);
+    let repo = repo.path.as_path();
     let upstream = count(repo, "HEAD..@{u}").unwrap_or(0);
     if BUILT_FROM.is_empty() {
-        return Update { new: 0, upstream };
+        return Update { new: 0, upstream, chat };
     }
     let head = Command::new("git").arg("-C").arg(repo).args(["rev-parse", "HEAD"]).output().ok();
     let head = head.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -57,7 +89,46 @@ fn update_in(repo: &Path) -> Update {
         Some(_) => count(repo, &format!("{BUILT_FROM}..HEAD")).filter(|n| *n > 0).unwrap_or(1),
         None => 0,
     };
-    Update { new, upstream }
+    Update { new, upstream, chat }
+}
+
+/// A git command that never stops to ask: no prompt nobody can see, no editor.
+fn quiet_git(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_MERGE_AUTOEDIT", "no")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// In a fork, fetch Chat's repository and merge its `main` into the branch
+/// checked out, with Git's own merge message. A merge that conflicts is
+/// undone, leaving the branch as it was, for a merge by hand.
+fn merge_chat(repo: &OwnRepo) -> Result<(), String> {
+    let Some(remote) = &repo.chat_remote else { return Ok(()) };
+    let path = repo.path.as_path();
+    let fetched = quiet_git(path).args(["fetch", "--quiet", remote]).output().map_err(|e| e.to_string())?;
+    if !fetched.status.success() {
+        return Err(format!("Couldn't fetch {remote}: {}", tail(&String::from_utf8_lossy(&fetched.stderr), 4)));
+    }
+    let wanted = format!("{remote}/main");
+    if count(path, &format!("HEAD..{wanted}")).unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let merged = quiet_git(path).args(["merge", "--no-edit", &wanted]).output().map_err(|e| e.to_string())?;
+    if merged.status.success() {
+        return Ok(());
+    }
+    let text = format!("{}{}", String::from_utf8_lossy(&merged.stdout), String::from_utf8_lossy(&merged.stderr));
+    if git::conflicted(path) > 0 {
+        let _ = quiet_git(path).args(["merge", "--abort"]).output();
+        return Err(format!("{wanted} conflicts with your changes, so nothing was merged or built. Merge it by hand, then build again."));
+    }
+    Err(format!("Couldn't merge {wanted}: {}", tail(&text, 4)))
 }
 
 /// The script's output, cut to its last lines: errors come at the end.
@@ -71,7 +142,7 @@ impl Workspace {
     pub(super) fn find_own_repo(&mut self, cx: &mut Context<Self>) {
         let folders: Vec<PathBuf> = self.projects.iter().filter_map(|p| p.path.clone()).collect();
         cx.spawn(async move |this, cx| {
-            let found = cx.background_executor().spawn(async move { folders.into_iter().find(|f| is_own_repo(f)) }).await;
+            let found = cx.background_executor().spawn(async move { folders.into_iter().find_map(|f| own_repo(&f)) }).await;
             let _ = this.update(cx, |s, cx| {
                 s.own_repo = found;
                 s.check_for_update(cx);
@@ -90,9 +161,9 @@ impl Workspace {
         if self.update_checking {
             return;
         }
-        let fetch = self.window_active && self.git_fetched.get(&repo).is_none_or(|at| at.elapsed() >= FETCH_EVERY);
+        let fetch = self.window_active && self.git_fetched.get(&repo.path).is_none_or(|at| at.elapsed() >= FETCH_EVERY);
         if fetch {
-            self.git_fetched.insert(repo.clone(), std::time::Instant::now());
+            self.git_fetched.insert(repo.path.clone(), std::time::Instant::now());
         }
         self.update_checking = true;
         cx.spawn(async move |this, cx| {
@@ -100,7 +171,10 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     if fetch {
-                        let _ = git::fetch_quietly(&repo);
+                        let _ = git::fetch_quietly(&repo.path);
+                        if let Some(remote) = &repo.chat_remote {
+                            let _ = quiet_git(&repo.path).args(["fetch", "--quiet", remote]).output();
+                        }
                     }
                     update_in(&repo)
                 })
@@ -133,6 +207,9 @@ impl Workspace {
             let built = cx
                 .background_executor()
                 .spawn(async move {
+                    // A fork takes Chat's latest first, so the build has it.
+                    merge_chat(&repo)?;
+                    let repo = repo.path;
                     let mut cmd = Command::new(repo.join("scripts/install-app.sh"));
                     cmd.current_dir(&repo).stdin(Stdio::null());
                     // cargo lives on the shell's PATH, not the bare one an app from the Dock starts with.
@@ -226,19 +303,25 @@ impl Workspace {
             });
             return Some(button.into_any_element());
         }
-        let Update { new, upstream } = self.update;
+        let Update { new, upstream, chat } = self.update;
         let commits = |n: usize| format!("{n} commit{}", if n == 1 { "" } else { "s" });
         let (lit, count, tip) = if self.restart_pending {
             (true, 0, "Installed: restarts once the last turn ends. Click to restart now".to_string())
         } else {
-            let mut tip = match new {
-                0 => "Build, install and restart Chat".to_string(),
-                n => format!("{} since this build: build, install and restart Chat", commits(n)),
+            let mut tip = match (new, chat) {
+                (0, 0) => "Build, install and restart Chat".to_string(),
+                (0, _) => "Merge, build, install and restart Chat".to_string(),
+                (n, 0) => format!("{} since this build: build, install and restart Chat", commits(n)),
+                (n, _) => format!("{} since this build: merge, build, install and restart Chat", commits(n)),
             };
+            if chat > 0 {
+                let remote = self.own_repo.as_ref().and_then(|r| r.chat_remote.clone()).unwrap_or_default();
+                tip += &format!("\n{} new on {remote}/main, merged in first", commits(chat));
+            }
             if upstream > 0 {
                 tip += &format!("\n{} on the remote to pull first", commits(upstream));
             }
-            (new > 0, new + upstream, tip)
+            (new + chat > 0, new + upstream + chat, tip)
         };
         let button = super::chrome::rail_button(colors, "install-restart", IconName::ArrowDown, lit, count, None, cap)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
@@ -249,7 +332,75 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::tail;
+    use super::{Command, git, is_chat_url, merge_chat, own_repo, tail, update_in};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn knows_chat_by_any_remote_url() {
+        assert!(is_chat_url("git@github.com:blackmann/chat"));
+        assert!(is_chat_url("https://github.com/blackmann/chat"));
+        assert!(is_chat_url("git@personal:blackmann/chat"));
+        assert!(!is_chat_url("git@personal:qwamicodes/chat"));
+        assert!(!is_chat_url("https://github.com/notblackmann/chat"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Chat's repository at `<tmp>/blackmann/chat`, and a fork of it whose
+    /// `origin` is elsewhere and whose `upstream` is Chat's.
+    fn fork(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("chat-self-update-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let chat = base.join("blackmann/chat");
+        std::fs::create_dir_all(chat.join("scripts")).unwrap();
+        git(&chat, &["init", "-q", "-b", "main"]);
+        std::fs::write(chat.join("scripts/install-app.sh"), "").unwrap();
+        std::fs::write(chat.join("a.txt"), "one\n").unwrap();
+        git(&chat, &["add", "."]);
+        git(&chat, &["commit", "-q", "-m", "one"]);
+        let mine = base.join("qwamicodes/chat");
+        std::fs::create_dir_all(&mine).unwrap();
+        git(&base, &["clone", "-q", chat.to_str().unwrap(), mine.to_str().unwrap()]);
+        git(&mine, &["remote", "rename", "origin", "upstream"]);
+        git(&mine, &["remote", "add", "origin", "git@personal:qwamicodes/chat.git"]);
+        git(&mine, &["checkout", "-q", "-b", "mine"]);
+        (chat, mine)
+    }
+
+    #[test]
+    fn a_fork_merges_chats_main_before_building() {
+        let (chat, mine) = fork("merge");
+        let repo = own_repo(&mine).expect("a fork of Chat is Chat's own repo");
+        assert_eq!(repo.chat_remote.as_deref(), Some("upstream"));
+        std::fs::write(mine.join("b.txt"), "mine\n").unwrap();
+        git(&mine, &["add", "."]);
+        git(&mine, &["commit", "-q", "-m", "mine"]);
+        std::fs::write(chat.join("c.txt"), "theirs\n").unwrap();
+        git(&chat, &["add", "."]);
+        git(&chat, &["commit", "-q", "-m", "theirs"]);
+        merge_chat(&repo).unwrap();
+        assert!(mine.join("b.txt").is_file() && mine.join("c.txt").is_file(), "both sides' commits");
+        assert_eq!(update_in(&repo).chat, 0, "nothing left to merge");
+        let _ = std::fs::remove_dir_all(chat.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_conflicting_merge_is_undone() {
+        let (chat, mine) = fork("conflict");
+        let repo = own_repo(&mine).unwrap();
+        std::fs::write(mine.join("a.txt"), "mine\n").unwrap();
+        git(&mine, &["commit", "-q", "-am", "mine"]);
+        std::fs::write(chat.join("a.txt"), "theirs\n").unwrap();
+        git(&chat, &["commit", "-q", "-am", "theirs"]);
+        let err = merge_chat(&repo).unwrap_err();
+        assert!(err.contains("conflicts"), "{err}");
+        assert_eq!(std::fs::read_to_string(mine.join("a.txt")).unwrap(), "mine\n", "left as it was");
+        assert_eq!(git::conflicted(&mine), 0);
+        let _ = std::fs::remove_dir_all(chat.parent().unwrap().parent().unwrap());
+    }
 
     #[test]
     fn keeps_the_last_lines() {
