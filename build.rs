@@ -13,9 +13,17 @@ fn main() {
     println!("cargo:rustc-env=CHAT_COMMIT={commit}");
 
     // Build again when HEAD moves: a checkout changes HEAD, a commit the
-    // branch's ref (loose, or packed away). A path that doesn't exist would
-    // rebuild every time, so only existing ones are watched.
-    let mut watched = vec![git(&["rev-parse", "--git-path", "HEAD"]), git(&["rev-parse", "--git-path", "packed-refs"])];
+    // branch's ref (loose, or packed away). HEAD's reflog changes on every
+    // move, and the refs folder catches a loose ref that's written after
+    // being packed away (a ref that wasn't there when this last ran isn't
+    // watched by its own path). A path that doesn't exist would rebuild
+    // every time, so only existing ones are watched.
+    let mut watched = vec![
+        git(&["rev-parse", "--git-path", "HEAD"]),
+        git(&["rev-parse", "--git-path", "packed-refs"]),
+        git(&["rev-parse", "--git-path", "logs/HEAD"]),
+        git(&["rev-parse", "--git-path", "refs/heads"]),
+    ];
     if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watched.push(git(&["rev-parse", "--git-path", &branch]));
     }
