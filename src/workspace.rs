@@ -77,7 +77,7 @@ use futures::StreamExt;
 use gpui::{prelude::FluentBuilder, *};
 use gpui_component::{input::InputState, resizable::ResizableState};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
@@ -281,6 +281,12 @@ pub struct Workspace {
     /// Whether the window has focus: a thread that finishes while it doesn't
     /// hasn't been seen, even if it's the one showing.
     window_active: bool,
+    /// Set while drawing when something on show breathes (an agent at work, a
+    /// mission due), so `tick_pulses` keeps frames coming for it.
+    pulsing: Cell<bool>,
+    pulse_ticker: Option<Task<()>>,
+    /// Where every pulse's beat is counted from, so they breathe together.
+    pulse_epoch: Instant,
     settings: Settings,
     projects: Vec<Project>,
     project: usize,
@@ -1010,6 +1016,9 @@ impl Workspace {
             commit_height_unsaved: false,
             divide_width_unsaved: false,
             window_active: window.is_window_active(),
+            pulsing: Cell::new(false),
+            pulse_ticker: None,
+            pulse_epoch: Instant::now(),
             editors: Rc::default(),
             missions: crate::missions::Missions::from_saved(store.as_ref().map(|s| s.load_missions()).unwrap_or_default()),
             tasks: store.as_ref().map(|s| s.load_tasks()).unwrap_or_default(),
@@ -1080,6 +1089,8 @@ impl Workspace {
         workspace.find_own_repo(cx);
         cx.observe_window_activation(window, |s, window, cx| {
             s.window_active = window.is_window_active();
+            // Pulses hold still behind other windows and breathe again on return.
+            cx.notify();
             // Leaving the window is a change of focus too.
             if !s.window_active && s.settings.save_mode == SaveMode::FocusChange {
                 s.save_all_edits(cx);
@@ -2882,9 +2893,49 @@ impl Workspace {
     }
 }
 
+/// How often a pulse is redrawn. Each frame redraws the whole window, so
+/// following the display (up to 120Hz) would keep the CPU busy for as long as
+/// an agent works; 30 frames a second still reads as a smooth breath.
+const PULSE_FRAME: Duration = Duration::from_millis(33);
+
+impl Workspace {
+    /// How far through a beat of `period` the pulses are, from 0 to 1, or
+    /// `None` when they should hold still: behind other windows nobody is
+    /// watching, and redrawing for them would only drain the battery.
+    fn pulse_phase(&self, period: Duration) -> Option<f32> {
+        if !self.window_active {
+            return None;
+        }
+        self.pulsing.set(true);
+        let beat = period.as_secs_f32();
+        Some(self.pulse_epoch.elapsed().as_secs_f32() % beat / beat)
+    }
+
+    /// Keeps frames coming, at `PULSE_FRAME`, while a pulse was drawn this
+    /// frame, and stops them once none is.
+    fn tick_pulses(&mut self, cx: &mut Context<Self>) {
+        if !self.pulsing.get() {
+            self.pulse_ticker = None;
+            return;
+        }
+        if self.pulse_ticker.is_some() {
+            return;
+        }
+        self.pulse_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PULSE_FRAME).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_component::resizable::{h_resizable, resizable_panel};
+        self.pulsing.set(false);
         self.main_window.get_or_insert(window.window_handle());
         if self.main_window == Some(window.window_handle()) {
             self.sync_browsers(cx);
@@ -3013,7 +3064,7 @@ impl Render for Workspace {
         } else {
             body
         };
-        ui::col()
+        let root = ui::col()
             .relative()
             .size_full()
             .bg(rgb(colors.background))
@@ -3284,7 +3335,9 @@ impl Render for Workspace {
             .when_some(self.mission_overlay(cx), |root, card| root.child(card))
             .when_some(self.toast_view(cx), |root, toast| root.child(toast))
             .when_some(self.confetti_overlay(), |root, burst| root.child(burst))
-            .children(self.window_overlays(window.window_handle(), cx))
+            .children(self.window_overlays(window.window_handle(), cx));
+        self.tick_pulses(cx);
+        root
     }
 }
 

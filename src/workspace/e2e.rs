@@ -5038,6 +5038,43 @@ fn a_message_from_another_thread_resumes_paused_hand_offs(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A README's images lay out as on GitHub: an `<img width>` at that width,
+/// centred when its block asks, and a big screenshot across the page.
+#[gpui::test]
+fn lays_out_readme_images_like_github(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::create_dir_all(project.join("assets")).unwrap();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([200, 40, 40, 255])).save(project.join("assets/icon.png")).unwrap();
+    image::RgbaImage::from_pixel(1600, 900, image::Rgba([40, 120, 200, 255])).save(project.join("assets/shot.png")).unwrap();
+    let readme = project.join("README.md");
+    std::fs::write(
+        &readme,
+        "<p align=\"center\">\n  <img src=\"assets/icon.png\" width=\"128\" alt=\"icon\">\n</p>\n\n# App\n\n![shot](assets/shot.png)\n",
+    )
+    .unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| s.open(TabKind::File(readme.clone()), cx));
+    d.settle();
+    d.act(|s, cx| {
+        s.previews.insert(readme.clone(), super::editing::Preview::Rendered);
+        cx.notify();
+    });
+    d.settle();
+    let page = d.cx.debug_bounds("file-rendered").expect("drawn");
+    let icon = d.cx.debug_bounds("md-image assets/icon.png").expect("the icon draws");
+    let shot = d.cx.debug_bounds("md-image assets/shot.png").expect("the screenshot draws");
+    assert_eq!(icon.size.width, px(128.), "the width the tag asks for: {icon:?}");
+    assert_eq!(icon.size.height, px(128.), "keeping its shape: {icon:?}");
+    let off_centre = (icon.center().x - page.center().x).abs();
+    assert!(off_centre < px(2.), "centred: {icon:?} in {page:?}");
+    assert!(shot.size.width > px(600.) && shot.size.width < page.size.width, "as wide as the page allows: {shot:?} in {page:?}");
+    let shape = f32::from(shot.size.height) / f32::from(shot.size.width);
+    assert!((shape - 0.5625).abs() < 0.01, "its own shape: {shot:?}");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// Markdown and SVG files can show as source, drawn, or both side by side,
 /// picked from the file's header; other files have no such choice. Mermaid
 /// fences in Markdown draw as their diagrams.
@@ -5046,7 +5083,9 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     let notes = project.join("NOTES.md");
-    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::write(&notes, "# Notes\n\nSome *words*.\n\n![shot](docs/shot.png)\n\n```mermaid\nflowchart LR\n  A --> B\n```\n").unwrap();
+    std::fs::create_dir_all(project.join("docs")).unwrap();
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([40, 120, 200, 255])).save(project.join("docs/shot.png")).unwrap();
     let logo = project.join("logo.svg");
     std::fs::write(&logo, r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#).unwrap();
     let mut d = boot(cx, &config);
@@ -5079,7 +5118,84 @@ fn draws_markdown_and_svg_beside_their_source(cx: &mut TestAppContext) {
         if file.extension().is_some_and(|e| e == "md") {
             let diagram = d.cx.debug_bounds("mermaid-diagram").expect("the fence draws as a diagram");
             assert!(diagram.size.height > px(30.), "{diagram:?}");
+            let drawn = d.cx.debug_bounds("mermaid-picture").expect("the diagram's picture");
+            let want = chat_widgets::mermaid::diagram("flowchart LR\n  A --> B", &chat_widgets::theme::Palette::for_tests(true)).unwrap();
+            let (shape, want) = (drawn.size.height / drawn.size.width, want.height / want.width);
+            assert!((shape - want).abs() < 0.02, "the diagram keeps its shape: {drawn:?}, {want}");
+            let shot = d.cx.debug_bounds("md-image docs/shot.png").expect("a relative image draws");
+            assert!(shot.size.width > px(10.), "{shot:?}");
         }
     }
 }
 
+
+/// An agent at work breathes on the rail: a few dozen frames a second while the
+/// window is in front, and none behind other windows, where nobody sees it and
+/// every frame would cost battery.
+#[gpui::test]
+fn pulses_only_while_the_window_is_in_front(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (_project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| s.start_thread(cx));
+    d.act(|s, _| s.projects[s.project].threads[0].state = super::ThreadState::Running);
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let ws = d.ws.clone();
+    let counted = frames.clone();
+    let _watch = d.cx.update(|_, cx| cx.observe(&ws, move |_, _| counted.set(counted.get() + 1)));
+    // A second of the app left alone, as frames asked for by anything.
+    let second = |d: &mut Driver, active: bool| {
+        d.act(|s, cx| {
+            s.window_active = active;
+            cx.notify();
+        });
+        frames.set(0);
+        for _ in 0..100 {
+            d.cx.executor().advance_clock(Duration::from_millis(10));
+            d.cx.run_until_parked();
+        }
+        frames.get()
+    };
+    let front = second(&mut d, true);
+    assert!((20..=40).contains(&front), "{front} frames in a second with the window in front");
+    assert_eq!(second(&mut d, false), 0, "frames behind other windows");
+    // Back in front, it breathes again; once the agent is done, it stops.
+    assert!(second(&mut d, true) >= 20);
+    d.act(|s, _| s.projects[s.project].threads[0].state = super::ThreadState::Idle);
+    assert!(second(&mut d, true) <= 1, "frames once the agent is done");
+}
+
+/// The commit button breathes while a message is being written. It's drawn in
+/// the side panel, built before the rest of the window, so its beat must count
+/// as much as the rail's.
+#[gpui::test]
+fn commit_button_breathes_while_writing(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    std::fs::write(project.join("change.txt"), "x").unwrap();
+    let mut d = boot(cx, &config);
+    d.settle();
+    d.act(|s, cx| {
+        s.side_open = true;
+        s.side = super::Side::Changes;
+        s.refresh_git(cx);
+    });
+    d.wait("the repository's state", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    let writing = project.clone();
+    d.act(move |s, cx| {
+        s.window_active = true;
+        s.commit_writing = Some((writing, gpui::Task::ready(())));
+        cx.notify();
+    });
+    let frames = Rc::new(std::cell::Cell::new(0));
+    let ws = d.ws.clone();
+    let counted = frames.clone();
+    let _watch = d.cx.update(|_, cx| cx.observe(&ws, move |_, _| counted.set(counted.get() + 1)));
+    for _ in 0..100 {
+        d.cx.executor().advance_clock(Duration::from_millis(10));
+        d.cx.run_until_parked();
+    }
+    assert!((20..=40).contains(&frames.get()), "{} frames in a second while writing", frames.get());
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
