@@ -9,7 +9,7 @@ fn side_glyph(side: Side) -> Icon {
         Side::Context => IconName::Asterisk.into(),
         Side::Changes => Glyph::Branch.into(),
         Side::Files => Glyph::Files.into(),
-        Side::Prs => IconName::GitHub.into(),
+        Side::Prs => IconName::Github.into(),
     }
 }
 

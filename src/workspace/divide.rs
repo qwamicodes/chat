@@ -10,7 +10,7 @@ use gpui::{KeyDownEvent, ListSizingBehavior, UniformListScrollHandle, uniform_li
 use gpui_component::{
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::Input,
+    input::Textarea,
 };
 use std::collections::BTreeSet;
 
@@ -796,7 +796,7 @@ impl Workspace {
     pub(super) fn divide_view(&self, root: &Path, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(state) = self.divides.get(root) else {
-            return empty(colors, IconName::GitHub, "Nothing to divide", "Open Divide & commit from the Changes page.").into_any_element();
+            return empty(colors, IconName::Github, "Nothing to divide", "Open Divide & commit from the Changes page.").into_any_element();
         };
         let changes = match &state.changes {
             None => return col().size_full().items_center().justify_center().child(spinner(colors)).into_any_element(),
@@ -1166,7 +1166,7 @@ impl Workspace {
                                     .on_click(cx.listener(move |s, _, window, cx| s.divide_write_message(&wr, id, window, cx))),
                             ),
                     )
-                    .child(Input::new(&self.divide_message).appearance(true)),
+                    .child(Textarea::new(&self.divide_message).appearance(true)),
             );
         }
         panel.child(
@@ -1203,7 +1203,7 @@ impl Workspace {
                         let click = cx.listener(move |s, e: &ClickEvent, window, cx| {
                             // Keys go to the tab, for moving what's picked.
                             if let Some(focus) = s.divides.get(&root).map(|d| d.focus.clone()) {
-                                window.focus(&focus);
+                                window.focus(&focus, cx);
                             }
                             s.divide_click(&root, &items, at, e.modifiers(), cx)
                         });
@@ -1345,7 +1345,7 @@ impl Workspace {
             }),
         )
         .with_sizing_behavior(ListSizingBehavior::Auto)
-        .track_scroll(state.list.clone())
+        .track_scroll(&state.list)
         .flex_1()
         .into_any_element()
     }

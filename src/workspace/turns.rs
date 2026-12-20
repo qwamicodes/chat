@@ -737,14 +737,14 @@ impl Workspace {
                     match self.edits.get(&full) {
                         Some(edit) => {
                             let decorations = self.decorations(&full, edit, cx);
-                            edit.input.update(cx, |s, _| s.decorations = decorations);
+                            edit.apply_decorations(decorations, cx);
                             div()
                                 .h(px(EDIT_HEIGHT))
                                 .border_b_1()
                                 .border_color(rgb(colors.row_border))
                                 .font_family(crate::theme::mono())
                                 .text_size(px(crate::theme::mono_size()))
-                                .child(gpui_component::input::Input::new(&edit.input).appearance(false).h_full())
+                                .child(gpui_component::input::Editor::new(&edit.input).appearance(false).h_full())
                                 .into_any_element()
                         }
                         None => label(colors, "Opening the editor…").px_3().py_2().into_any_element(),

@@ -8,7 +8,7 @@ use crate::{icons::Glyph, settings::Note};
 use gpui_component::{
     IconName, Sizable,
     button::{Button, ButtonVariants},
-    input::{Enter, Input, InputEvent},
+    input::{Enter, InputEvent, Textarea},
 };
 
 /// How tall the list of notes grows before it scrolls.
@@ -233,7 +233,7 @@ impl Workspace {
                         }))
                         .key_context("Notes")
                         .capture_action(cx.listener(Self::note_enter))
-                        .child(Input::new(&self.note_edit_input).small().appearance(false)),
+                        .child(Textarea::new(&self.note_edit_input).small().appearance(false)),
                 );
                 continue;
             }
@@ -330,7 +330,7 @@ impl Workspace {
                         .bg(rgb(colors.background))
                         .key_context("Notes")
                         .capture_action(cx.listener(Self::note_enter))
-                        .child(Input::new(&self.note_input).small().appearance(false)),
+                        .child(Textarea::new(&self.note_input).small().appearance(false)),
                 )
                 .children(picked_bar)
                 .child(div().id("notes-list").max_h(px(NOTES_HEIGHT)).overflow_y_scroll().child(list))

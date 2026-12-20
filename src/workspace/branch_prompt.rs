@@ -465,7 +465,7 @@ impl Workspace {
             .child(div().font_family(crate::theme::mono()).text_color(rgb(colors.blue)).child(base.clone()))
             .child(icon(IconName::ChevronDown).size(px(10.)))
             .tooltip(|w, cx| gpui_component::tooltip::Tooltip::new("The branch to start from; it's pulled first").build(w, cx));
-        Some(self.popover_trigger("branch-base", trigger, Corner::BottomLeft, 260., Some("Start from a branch…"), move |s, weak, _| {
+        Some(self.popover_trigger("branch-base", trigger, Anchor::BottomLeft, 260., Some("Start from a branch…"), move |s, weak, _| {
             use crate::menu::{Entry, Item};
             let Some(snapshot) = s.snapshot_of(&dir) else { return Vec::new() };
             let mut entries = vec![Entry::Label("Start the new branch from".into())];
