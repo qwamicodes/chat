@@ -127,6 +127,9 @@ pub struct Settings {
     pub projects: Vec<ProjectEntry>,
     /// Any command that speaks ACP on stdio can be listed here.
     pub agents: Vec<AgentSpec>,
+    /// The agents Chat ships that were already added to `agents`, so one
+    /// shipped later is added once and one taken out stays out.
+    pub shipped_agents: Vec<String>,
     /// The agent new threads start with in projects that never picked one:
     /// the last one picked anywhere.
     pub agent: usize,
@@ -331,6 +334,7 @@ impl Settings {
             .and_then(|d| std::fs::read(d.join("settings.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
             .unwrap_or_default();
+        settings.add_shipped_agents();
         if settings.agents.is_empty() {
             settings.agents = AgentSpec::defaults();
         }
@@ -343,6 +347,21 @@ impl Settings {
         settings.commit_box_height = settings.commit_box_height.filter(|h| h.is_finite() && *h >= COMMIT_BOX_MIN);
         settings.divide_groups_width = settings.divide_groups_width.filter(|w| w.is_finite() && *w >= DIVIDE_GROUPS_MIN);
         settings
+    }
+    fn add_shipped_agents(&mut self) {
+        // Settings from before this list had the first two shipped agents.
+        if self.shipped_agents.is_empty() && !self.agents.is_empty() {
+            self.shipped_agents = vec!["Claude Code".into(), "Codex".into()];
+        }
+        for spec in AgentSpec::defaults() {
+            if self.shipped_agents.contains(&spec.name) {
+                continue;
+            }
+            self.shipped_agents.push(spec.name.clone());
+            if !self.agents.iter().any(|a| a.name == spec.name) {
+                self.agents.push(spec);
+            }
+        }
     }
     pub fn save(&self) -> anyhow::Result<()> {
         let dir = dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
@@ -361,6 +380,22 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shipped_agent_is_added_once_and_stays_out_once_removed() {
+        let mut fresh = Settings::default();
+        fresh.add_shipped_agents();
+        assert_eq!(fresh.agents, AgentSpec::defaults());
+
+        let mut old: Settings = serde_json::from_str(r#"{"agents": [{"name": "Codex", "command": "npx"}]}"#).unwrap();
+        old.add_shipped_agents();
+        let names: Vec<_> = old.agents.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Codex", "OpenCode"], "Claude Code was taken out before; OpenCode is new");
+
+        old.agents.pop();
+        old.add_shipped_agents();
+        assert_eq!(old.agents.len(), 1, "OpenCode, taken out, stays out");
+    }
 
     #[test]
     fn old_settings_default_to_steer_mode() {

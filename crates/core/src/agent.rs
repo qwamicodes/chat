@@ -37,6 +37,7 @@ use std::{
 
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
+const OPENCODE_PACKAGE: &str = "opencode-ai";
 
 /// How to start an agent that speaks ACP on its stdio.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,11 +55,14 @@ impl AgentSpec {
             args: args.iter().map(|a| a.to_string()).collect(),
         }
     }
-    /// Claude Code and Codex, through their ACP adapters.
+    /// Claude Code and Codex, through their ACP adapters, and OpenCode, which
+    /// speaks ACP itself. OpenCode isn't run through npx: npm's `opencode-ai`
+    /// trails the app and can't open its database.
     pub fn defaults() -> Vec<Self> {
         vec![
             Self::new("Claude Code", "npx", &["-y", CLAUDE_ACP_PACKAGE]),
             Self::new("Codex", "npx", &["-y", CODEX_ACP_PACKAGE]),
+            Self::new("OpenCode", "opencode", &["acp"]),
         ]
     }
 
@@ -66,6 +70,9 @@ impl AgentSpec {
     pub fn brand(&self) -> Option<crate::icons::Glyph> {
         let hay = std::iter::once(&self.name).chain(std::iter::once(&self.command)).chain(&self.args).map(|s| s.to_lowercase());
         for s in hay {
+            if s.contains("opencode") {
+                return Some(crate::icons::Glyph::OpenCode);
+            }
             if s.contains("claude") {
                 return Some(crate::icons::Glyph::Claude);
             }
@@ -77,12 +84,20 @@ impl AgentSpec {
     }
 
     /// The command that signs this agent in from a terminal, for the adapters
-    /// Chat knows. Claude Code's adapter carries its own CLI; Codex has its own.
+    /// Chat knows. Claude Code's adapter carries its own CLI; Codex and
+    /// OpenCode have their own.
     fn sign_in(&self) -> Option<String> {
         if self.uses_claude_adapter() {
             Some(format!("npx -y {CLAUDE_ACP_PACKAGE} --cli auth login"))
         } else if self.uses_codex_adapter() {
             Some("npx -y @openai/codex login".into())
+        } else if self.uses_opencode() {
+            Some(if self.command == "npx" {
+                format!("npx -y {OPENCODE_PACKAGE} auth login")
+            } else {
+                let installed = (self.command == "opencode" && crate::lsp::which("opencode", None).is_none()).then(installed_opencode).flatten();
+                format!("{} auth login", installed.map_or(self.command.clone(), |p| p.to_string_lossy().into_owned()))
+            })
         } else {
             None
         }
@@ -110,6 +125,14 @@ impl AgentSpec {
     /// next: Codex writes it to its config.
     pub fn saves_picks(&self) -> bool {
         self.uses_codex_adapter()
+    }
+
+    /// OpenCode run as `opencode acp`, installed or through npx.
+    pub(crate) fn uses_opencode(&self) -> bool {
+        matches!(Path::new(&self.command).file_name().and_then(OsStr::to_str), Some("opencode" | "opencode-cli"))
+            || self.args.iter().any(|arg| {
+                arg == OPENCODE_PACKAGE || arg.strip_prefix(OPENCODE_PACKAGE).is_some_and(|suffix| suffix.starts_with('@'))
+            })
     }
 
     pub(crate) fn uses_codex_adapter(&self) -> bool {
@@ -1581,6 +1604,11 @@ async fn find_command(command: &str) -> Result<(PathBuf, Option<String>), String
             if let Some(found) = crate::lsp::which(&command, path.as_deref()) {
                 break Ok((found, path));
             }
+            if command == "opencode"
+                && let Some(found) = installed_opencode()
+            {
+                break Ok((found, path));
+            }
             if started.elapsed() >= COMMAND_WAIT {
                 let searched = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
                 break Err(format!("`{command}` wasn't found on PATH ({searched})"));
@@ -1591,6 +1619,18 @@ async fn find_command(command: &str) -> Result<(PathBuf, Option<String>), String
         let _ = tx.send(found);
     });
     rx.await.unwrap_or_else(|_| Err("Couldn't look for the agent's command".to_string()))
+}
+
+/// OpenCode where its installer and its desktop app put it, for when it
+/// isn't on PATH.
+fn installed_opencode() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut places: Vec<PathBuf> = home.iter().map(|h| h.join(".opencode/bin/opencode")).collect();
+    if cfg!(target_os = "macos") {
+        places.push("/Applications/OpenCode.app/Contents/Resources/opencode-cli".into());
+        places.extend(home.iter().map(|h| h.join("Applications/OpenCode.app/Contents/Resources/opencode-cli")));
+    }
+    places.into_iter().find(|p| p.is_file())
 }
 
 /// The npx cache folder an `ENOTEMPTY` failure names, as `…/_npx/<hash>`.
@@ -1696,7 +1736,7 @@ mod tests {
 
     #[test]
     fn the_session_prompt_carries_the_thread_rules() {
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, _] = AgentSpec::defaults().try_into().unwrap();
         let meta = session_meta(&claude).expect("Claude gets a session prompt");
         let prompt = meta["systemPrompt"]["append"].as_str().unwrap();
         assert!(prompt.contains("only when the user asks for a new thread"), "{prompt}");
@@ -1863,11 +1903,16 @@ mod tests {
     /// Drive the stand-in agent through a model switch and a steer during a permission request.
     #[test]
     fn a_signed_out_agent_is_told_apart_with_its_sign_in_command() {
-        let [claude, codex] = AgentSpec::defaults().try_into().unwrap();
+        let [claude, codex, opencode] = AgentSpec::defaults().try_into().unwrap();
         let refused = || agent_client_protocol::Error::from(ErrorCode::AUTH_REQUIRED);
         let Failure::SignedOut { agent, command } = claude.failure(refused()) else { panic!() };
         assert_eq!((agent.as_str(), command.as_deref()), ("Claude Code", Some("npx -y @agentclientprotocol/claude-agent-acp --cli auth login")));
         assert!(matches!(codex.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c.contains("codex login")));
+        assert!(matches!(opencode.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c.ends_with("auth login")));
+        let npx = AgentSpec::new("OpenCode", "npx", &["-y", "opencode-ai", "acp"]);
+        assert!(matches!(npx.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c == "npx -y opencode-ai auth login"));
+        let installed = AgentSpec::new("OpenCode", "/opt/homebrew/bin/opencode", &["acp"]);
+        assert!(matches!(installed.failure(refused()), Failure::SignedOut { command: Some(c), .. } if c == "/opt/homebrew/bin/opencode auth login"));
         let other = AgentSpec::new("Mock", "python3", &["mock-agent.py"]);
         assert_eq!(other.failure(refused()), Failure::SignedOut { agent: "Mock".into(), command: None });
         let broken = agent_client_protocol::Error::from(ErrorCode::INTERNAL_ERROR);

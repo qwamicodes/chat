@@ -33,6 +33,14 @@ pub fn rank(agent: &AgentSpec, mode: &str) -> Option<Rank> {
             "full-access" => Some(Rank::FullAccess),
             _ => None,
         }
+    } else if agent.uses_opencode() {
+        // OpenCode's build agent runs tools without asking unless its config
+        // says otherwise, so it's ranked as broad as it can be.
+        match mode {
+            "plan" => Some(Rank::ApprovalRequired),
+            "build" => Some(Rank::FullAccess),
+            _ => None,
+        }
     } else {
         None
     }
@@ -45,6 +53,8 @@ pub fn known_modes(agent: &AgentSpec) -> Vec<String> {
         &["default", "acceptEdits", "plan", "bypassPermissions"]
     } else if agent.uses_codex_adapter() {
         &["read-only", "auto", "full-access"]
+    } else if agent.uses_opencode() {
+        &["build", "plan"]
     } else {
         &[]
     };
@@ -54,7 +64,7 @@ pub fn known_modes(agent: &AgentSpec) -> Vec<String> {
 /// Plan mode: it may look but not change. A plan-mode caller can't make a
 /// thread that may change things, whatever its rank.
 pub fn is_plan(agent: &AgentSpec, mode: &str) -> bool {
-    agent.uses_claude_adapter() && mode == "plan"
+    (agent.uses_claude_adapter() || agent.uses_opencode()) && mode == "plan"
 }
 
 fn denied(mode: &str, caller: &str) -> String {
@@ -127,11 +137,24 @@ mod tests {
     fn codex() -> AgentSpec {
         AgentSpec { name: "Codex".into(), command: "npx".into(), args: vec!["-y".into(), "@agentclientprotocol/codex-acp".into()] }
     }
+    fn opencode() -> AgentSpec {
+        AgentSpec { name: "OpenCode".into(), command: "opencode".into(), args: vec!["acp".into()] }
+    }
     fn custom() -> AgentSpec {
         AgentSpec { name: "Mine".into(), command: "my-agent".into(), args: Vec::new() }
     }
     fn modes(list: &[&str]) -> Vec<String> {
         list.iter().map(|m| m.to_string()).collect()
+    }
+
+    #[test]
+    fn opencode_plan_may_not_start_a_build_thread() {
+        assert_eq!(rank(&opencode(), "build"), Some(Rank::FullAccess));
+        assert!(is_plan(&opencode(), "plan"));
+        let build = modes(&["build", "plan"]);
+        assert_eq!(child_mode((&opencode(), "plan"), &opencode(), &build, Some("build")).as_deref().ok(), None);
+        assert_eq!(child_mode((&claude(), "plan"), &opencode(), &build, None).as_deref(), Ok("plan"));
+        assert_eq!(child_mode((&codex(), "full-access"), &opencode(), &build, None).as_deref(), Ok("build"));
     }
 
     #[test]

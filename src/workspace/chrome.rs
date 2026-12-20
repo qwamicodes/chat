@@ -159,7 +159,7 @@ pub fn tab_glyph(kind: &TabKind) -> Icon {
     }
 }
 
-/// An agent's mark: Claude's or OpenAI's for theirs, a robot for anything else.
+/// An agent's mark: Claude's, OpenAI's or OpenCode's for theirs, a robot for anything else.
 pub fn agent_glyph(spec: Option<&crate::settings::AgentSpec>) -> Icon {
     match spec.and_then(|s| s.brand()) {
         Some(glyph) => glyph.into(),
