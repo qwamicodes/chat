@@ -1525,6 +1525,53 @@ fn typing_fills_the_composer(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
+/// A prompted note goes to the message box and comes back with an undo, and
+/// the list can be searched.
+#[gpui::test]
+fn takes_back_a_prompted_note_and_searches(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let texts = |s: &Workspace| s.notes().iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    for note in ["fix the header", "add dark mode"] {
+        d.act(|s, cx| s.add_note(note.into(), cx));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let composer = d.read(|s| s.composer.clone());
+    d.cx.update(|window, cx| composer.update(cx, |c, cx| c.set_value("typed", window, cx)));
+    let older = d.read(|s| s.notes()[1].at);
+    d.act(|s, cx| s.prompt_notes([older].into(), cx));
+    assert_eq!(d.read(texts), ["add dark mode"]);
+    let newer = d.read(|s| s.notes()[0].at);
+    d.act(|s, cx| s.prompt_notes([newer].into(), cx));
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).value().to_string()), "typed\n\nfix the header\n\nadd dark mode");
+
+    // The last one first, then the one before it, each to its own place.
+    d.act(|s, cx| s.undo_note_prompt(cx));
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).value().to_string()), "typed\n\nfix the header");
+    d.act(|s, cx| s.undo_note_prompt(cx));
+    assert_eq!(d.cx.update(|_, cx| composer.read(cx).value().to_string()), "typed");
+    assert_eq!(d.read(texts), ["add dark mode", "fix the header"]);
+    assert!(d.read(|s| s.prompted_notes.is_empty()));
+
+    // The search takes the typing; Escape closes it.
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.toggle_note_search(window, cx)));
+    d.settle();
+    d.keys("d a r k");
+    assert_eq!(d.cx.update(|_, cx| ws.read(cx).note_search.read(cx).value().to_string()), "dark");
+    d.keys("escape");
+    assert!(!d.read(|s| s.note_search_open));
+
+    // Once sent, there's nothing to take back.
+    d.act(|s, cx| s.prompt_notes([older].into(), cx));
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.submit(&crate::Submit, window, cx)));
+    d.settle();
+    assert!(d.read(|s| s.prompted_notes.is_empty()));
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
 /// The commit message field takes a click and the typing after it, with the
 /// chat showing as with any other tab.
 #[gpui::test]

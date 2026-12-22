@@ -575,6 +575,11 @@ pub struct Workspace {
     editing_note: Option<i64>,
     /// Notes picked to prompt together, by when they were noted.
     picked_notes: std::collections::BTreeSet<i64>,
+    /// Notes put in a message box and not sent yet, oldest first, to take back.
+    prompted_notes: Vec<notes::Prompted>,
+    /// The field that narrows the notes to those matching, while it's open.
+    note_search: Entity<InputState>,
+    note_search_open: bool,
     /// Each repository's pull requests, by its root, for the PRs page.
     prs: HashMap<PathBuf, prs::Prs>,
     /// Repositories whose PRs have been asked for, so a page shown asks once.
@@ -734,6 +739,7 @@ impl Workspace {
         let thread_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads…"));
         let note_input =
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 12).placeholder("Jot an idea or a fix for later…"));
+        let note_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search notes…"));
         let note_edit_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
         let composer = cx.new(|cx| composer::Composer::new(window, cx).rows(2, 12).placeholder("Ask for a change, or how something works…"));
         cx.observe(&thread_search, |s, _, cx| {
@@ -847,6 +853,9 @@ impl Workspace {
             note_edit_input,
             editing_note: None,
             picked_notes: Default::default(),
+            prompted_notes: Vec::new(),
+            note_search,
+            note_search_open: false,
             thread_find,
             thread_find_open: false,
             return_focus: None,
@@ -1167,6 +1176,7 @@ impl Workspace {
         );
         self.editing_note = None;
         self.picked_notes.clear();
+        self.note_search_open = false;
         self.project_inputs.insert(leaving_id, inputs);
         self.restore_project_inputs = true;
         self.project = index;
@@ -2260,6 +2270,7 @@ impl Workspace {
         self.retitle_for(id, &title, cx);
         self.sync_checkpoints(cx);
         self.quote_marks.retain(|m| m.thread != id);
+        self.prompted_notes.retain(|p| p.thread != Some(id));
         self.clear_composer = true;
         self.clear_browser_notes(cx);
         self.active = 0;

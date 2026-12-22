@@ -1,14 +1,15 @@
 //! Notes at the foot of the thread list: ideas and fixes that come up while
 //! an agent works, jotted down to prompt later. Each project keeps its own,
 //! in settings; a note can be rewritten, put into the composer to send on its
-//! own or picked with others to send together, or let go.
+//! own or picked with others to send together (and taken back until it's sent),
+//! or let go. A search narrows the list.
 use super::ui::*;
 use super::*;
 use crate::{icons::Glyph, settings::Note};
 use gpui_component::{
-    IconName, Sizable,
+    IconName, Selectable as _, Sizable,
     button::{Button, ButtonVariants},
-    input::{Enter, InputEvent, Textarea},
+    input::{Enter, Input, InputEvent, Textarea},
 };
 
 /// How tall the list of notes grows before it scrolls.
@@ -23,6 +24,32 @@ fn combined(notes: &[&str]) -> String {
     }
 }
 
+/// Notes put in a message box, kept to take back until the message is sent.
+pub(super) struct Prompted {
+    /// The project whose notes they are, by its key.
+    project: String,
+    /// The thread whose message box they went into.
+    pub(super) thread: Option<usize>,
+    notes: Vec<Note>,
+    /// What went into the message box: the gap before the notes, then the notes.
+    gap: &'static str,
+    text: String,
+}
+
+/// Where prompted notes still stand in a message, with the gap before them if
+/// that's there too. None once they've been changed or removed.
+fn prompted_range(message: &str, gap: &str, text: &str) -> Option<std::ops::Range<usize>> {
+    let start = message.rfind(text)?;
+    let gap = if message[..start].ends_with(gap) { gap.len() } else { 0 };
+    Some(start - gap..start + text.len())
+}
+
+/// Whether a note has every word of the search, in any case and order.
+fn matches(note: &str, query: &str) -> bool {
+    let note = note.to_lowercase();
+    query.to_lowercase().split_whitespace().all(|word| note.contains(word))
+}
+
 impl Workspace {
     /// The rewrite field keeps the change when you look away. Enter in either
     /// field is caught by `note_enter` before it reaches the input.
@@ -34,6 +61,27 @@ impl Workspace {
             }
         })
         .detach();
+        cx.subscribe(&self.note_search, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    /// Open the search with its field empty and ready to type in, or close it.
+    pub(super) fn toggle_note_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_search_open = !self.note_search_open;
+        if self.note_search_open {
+            self.notes_folded = false;
+            self.note_search.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        } else {
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+        }
+        cx.notify();
     }
 
     /// Enter keeps the note (a new one, or the rewrite); Shift+Enter goes on to
@@ -54,7 +102,7 @@ impl Workspace {
         }
     }
 
-    fn notes(&self) -> &[Note] {
+    pub(super) fn notes(&self) -> &[Note] {
         self.settings.notes.get(&self.current_project().key()).map_or(&[], Vec::as_slice)
     }
 
@@ -69,15 +117,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn add_note(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(super) fn add_note(&mut self, text: String, cx: &mut Context<Self>) {
         let mut notes = self.notes().to_vec();
         notes.insert(0, Note { text, at: crate::model::now_ms() });
         self.notes_folded = false;
+        // A search could hide the note just added.
+        self.note_search_open = false;
         self.save_notes(notes, cx);
     }
 
-    /// Let go of the notes noted at `at`, giving back their text in list order.
-    fn take_notes(&mut self, at: &std::collections::BTreeSet<i64>, cx: &mut Context<Self>) -> Vec<String> {
+    /// Let go of the notes noted at `at`, giving them back in list order.
+    fn take_notes(&mut self, at: &std::collections::BTreeSet<i64>, cx: &mut Context<Self>) -> Vec<Note> {
         let (taken, kept): (Vec<Note>, Vec<Note>) = self.notes().iter().cloned().partition(|n| at.contains(&n.at));
         self.picked_notes.retain(|a| !at.contains(a));
         if self.editing_note.is_some_and(|a| at.contains(&a)) {
@@ -86,19 +136,20 @@ impl Workspace {
         if !taken.is_empty() {
             self.save_notes(kept, cx);
         }
-        taken.into_iter().map(|n| n.text).collect()
+        taken
     }
 
-    /// Put notes in the composer to send, and let them go from the list.
-    fn prompt_notes(&mut self, at: std::collections::BTreeSet<i64>, cx: &mut Context<Self>) {
-        let texts = self.take_notes(&at, cx);
-        if texts.is_empty() {
+    /// Put notes in the composer to send, and let them go from the list. They
+    /// can be taken back until the message is sent.
+    pub(super) fn prompt_notes(&mut self, at: std::collections::BTreeSet<i64>, cx: &mut Context<Self>) {
+        let taken = self.take_notes(&at, cx);
+        if taken.is_empty() {
             return;
         }
-        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let texts: Vec<&str> = taken.iter().map(|n| n.text.as_str()).collect();
         // After whatever is typed already, never in its place.
-        let notes = combined(&texts);
-        self.composer.update(cx, |c, cx| {
+        let text = composer::Draft::plain(&combined(&texts)).text;
+        let gap = self.composer.update(cx, |c, cx| {
             let end = c.content().text.len();
             let gap = match c.content().text.as_str() {
                 "" => "",
@@ -106,10 +157,33 @@ impl Workspace {
                 typed if typed.ends_with('\n') => "\n",
                 _ => "\n\n",
             };
-            c.replace(end..end, composer::Draft::plain(&format!("{gap}{notes}")), cx);
+            c.replace(end..end, composer::Draft::plain(&format!("{gap}{text}")), cx);
+            gap
         });
+        self.prompted_notes.push(Prompted { project: self.current_project().key(), thread: self.draft_owner, notes: taken, gap, text });
         self.active = 0;
         cx.notify();
+    }
+
+    /// Whether these notes went into the message box on show.
+    fn prompted_here(&self, prompted: &Prompted) -> bool {
+        prompted.thread == self.draft_owner && prompted.project == self.current_project().key()
+    }
+
+    /// Put the notes last prompted back in the list, and take their text out
+    /// of the message box, unless it was changed there: then it stays.
+    pub(super) fn undo_note_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = self.prompted_notes.iter().rposition(|p| self.prompted_here(p)) else { return };
+        let prompted = self.prompted_notes.remove(last);
+        self.composer.update(cx, |c, cx| {
+            if let Some(range) = prompted_range(c.value(), prompted.gap, &prompted.text) {
+                c.replace(range, composer::Draft::default(), cx);
+            }
+        });
+        let mut notes = self.notes().to_vec();
+        notes.extend(prompted.notes);
+        notes.sort_by_key(|n| std::cmp::Reverse(n.at));
+        self.save_notes(notes, cx);
     }
 
     fn toggle_note_pick(&mut self, at: i64, cx: &mut Context<Self>) {
@@ -152,7 +226,8 @@ impl Workspace {
     }
 
     /// The Notes section under the threads: its count and a fold, the field
-    /// to jot in, what's picked to send together, and the notes, newest first.
+    /// to jot in, the search, what was just prompted, what's picked to send
+    /// together, and the notes, newest first.
     /// A click picks a note; a double click or the pencil rewrites it.
     pub(super) fn notes_view(&self, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
@@ -172,10 +247,72 @@ impl Workspace {
             .child(icon(Glyph::Pencil).size(px(12.)).text_color(rgb(colors.muted)))
             .child(div().text_size(px(crate::theme::scaled_ui(12.))).font_weight(FontWeight::MEDIUM).text_color(rgb(colors.muted)).child("Notes"))
             .when(!notes.is_empty(), |s| s.child(count_badge(colors, notes.len())))
+            .child(div().flex_1())
+            .when(!notes.is_empty() || self.note_search_open, |s| {
+                s.child(
+                    Button::new("notes-search")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Search)
+                        .selected(self.note_search_open)
+                        .tooltip("Search notes")
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            cx.stop_propagation();
+                            s.toggle_note_search(window, cx);
+                        })),
+                )
+            })
             .on_click(cx.listener(|s, _, _, cx| {
                 s.notes_folded = !s.notes_folded;
                 cx.notify();
             }));
+        let query = if self.note_search_open { self.note_search.read(cx).value().trim().to_string() } else { String::new() };
+        let search = self.note_search_open.then(|| {
+            div()
+                .mx_2()
+                .mb_1()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(colors.border))
+                .bg(rgb(colors.background))
+                .capture_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        s.toggle_note_search(window, cx);
+                    }
+                }))
+                .child(
+                    Input::new(&self.note_search)
+                        .small()
+                        .appearance(false)
+                        .prefix(icon(IconName::Search).text_color(rgb(colors.muted)))
+                        .cleanable(true),
+                )
+        });
+        let prompted_bar = self.prompted_notes.iter().rfind(|p| self.prompted_here(p)).map(|prompted| {
+            let said = match prompted.notes.len() {
+                1 => "Note in the message box".to_string(),
+                n => format!("{n} notes in the message box"),
+            };
+            row()
+                .mx_2()
+                .mb_1()
+                .pl_2()
+                .gap_1()
+                .h(px(28.))
+                .rounded(px(5.))
+                .bg(rgb(colors.selected))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.text)).child(said))
+                .child(
+                    Button::new("notes-undo-prompt")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Undo2)
+                        .label("Undo")
+                        .tooltip("Take it out of the message box and put it back in the list")
+                        .on_click(cx.listener(|s, _, _, cx| s.undo_note_prompt(cx))),
+                )
+        });
         let picked_bar = (!picked.is_empty()).then(|| {
             let send = picked.clone();
             row()
@@ -208,7 +345,12 @@ impl Workspace {
                 )
         });
         let mut list = col().pb_1();
-        for (i, note) in notes.iter().enumerate() {
+        // The one being rewritten stays, whatever its text was.
+        let shown: Vec<&Note> = notes.iter().filter(|n| self.editing_note == Some(n.at) || matches(&n.text, &query)).collect();
+        if shown.is_empty() && !query.is_empty() {
+            list = list.child(div().px_3().py_1().text_size(px(crate::theme::scaled_ui(12.))).text_color(rgb(colors.muted)).child("No matches"));
+        }
+        for (i, note) in shown.into_iter().enumerate() {
             let at = note.at;
             let group = SharedString::from(format!("note-{i}"));
             let when = super::transcript::clock(at, now);
@@ -332,6 +474,8 @@ impl Workspace {
                         .capture_action(cx.listener(Self::note_enter))
                         .child(Textarea::new(&self.note_input).small().appearance(false)),
                 )
+                .children(prompted_bar)
+                .children(search)
                 .children(picked_bar)
                 .child(div().id("notes-list").max_h(px(NOTES_HEIGHT)).overflow_y_scroll().child(list))
             })
@@ -340,12 +484,27 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::combined;
+    use super::{combined, matches, prompted_range};
 
     #[test]
     fn one_note_goes_as_it_is_and_more_as_a_list() {
         assert_eq!(combined(&["fix the header"]), "fix the header");
         assert_eq!(combined(&["fix the header", "add dark mode"]), "- fix the header\n- add dark mode");
         assert_eq!(combined(&["fix the header\nand the footer", "add dark mode"]), "- fix the header\n  and the footer\n- add dark mode");
+    }
+
+    #[test]
+    fn a_prompted_note_is_found_with_its_gap_until_it_changes() {
+        assert_eq!(prompted_range("fix it", "", "fix it"), Some(0..6));
+        assert_eq!(prompted_range("typed\n\nfix it, and more", "\n\n", "fix it"), Some(5..13));
+        assert_eq!(prompted_range("fix it", "\n\n", "fix it"), Some(0..6));
+        assert_eq!(prompted_range("typed\n\nfix that", "\n\n", "fix it"), None);
+    }
+
+    #[test]
+    fn a_search_wants_every_word_in_any_order() {
+        assert!(matches("Fix the Header", "header fix"));
+        assert!(matches("Fix the Header", ""));
+        assert!(!matches("Fix the Header", "header footer"));
     }
 }
