@@ -2062,12 +2062,12 @@ fn answers_the_agents_questions(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
-/// The question card answers from the keyboard: it takes the keys when it
-/// shows, arrows and Space choose, Tab moves into the "Other" box (where Space
-/// types), and ⌘ Enter sends it all and hands the keys back to the composer.
+/// The question dock answers from the keyboard: it takes the composer's place
+/// and keys, arrows and Space choose, typing starts an answer of one's own in
+/// place of the pick, and ⌘ Enter sends it and gives the composer back.
 #[gpui::test]
 fn answers_the_agents_questions_from_the_keyboard(cx: &mut TestAppContext) {
-    use crate::model::{AskOutcome, Block};
+    use crate::model::Block;
     let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
     let (project, config) = fixture();
     let mut d = boot(cx, &config);
@@ -2091,27 +2091,24 @@ fn answers_the_agents_questions_from_the_keyboard(cx: &mut TestAppContext) {
     let picks = d.read(|s| s.waiting_ask().unwrap().1.picks.get("question_0").cloned());
     assert_eq!(picks, Some(vec!["Redis".to_string()]));
 
-    d.keys("tab");
+    d.cx.executor().advance_clock(Duration::from_secs(1));
+    d.settle();
+    assert!(d.cx.debug_bounds("composer").is_none(), "the question stands in the composer's place");
+
+    // Typing at the choices goes into the "Other" box, Space and all, and is the answer now.
     d.keys("f o r space c a c h i n g");
     let typed = d.read(|s| s.ask_inputs.iter().find(|((_, _, f), _)| f == "question_0_custom").map(|(_, i)| i.clone()));
     let typed = d.cx.update(|_, cx| typed.unwrap().read(cx).value().to_string());
     assert_eq!(typed, "for caching");
+    assert_eq!(d.read(|s| s.waiting_ask().unwrap().1.picks.get("question_0").cloned()), None);
 
     d.keys("cmd-enter");
-    let shown = d.read(|s| {
-        s.current_thread().unwrap().blocks.iter().find_map(|b| match b {
-            Block::Ask(a) => match &a.outcome {
-                Some(AskOutcome::Answered(answers)) => Some(answers.clone()),
-                _ => None,
-            },
-            _ => None,
-        })
-    });
-    assert_eq!(shown, Some(vec![("Database".into(), "Redis".into()), ("Other".into(), "for caching".into())]));
+    let shown = d.read(|s| answers_shown(s));
+    assert_eq!(shown, Some(vec![("Other".into(), "for caching".into())]));
     let composer_focused = d.cx.update(|window, cx| gpui::Focusable::focus_handle(ws.read(cx).composer.read(cx), cx).is_focused(window));
     assert!(composer_focused, "the composer gets the keys back");
 
-    // Escape skips, without also stopping the agent.
+    // Escape leaves the question be, from the card, its box or the composer.
     d.wait("the first turn to end", 30, |d| d.read(|s| !s.current_thread().unwrap().state.busy()));
     d.cx.update(|window, cx| {
         ws.update(cx, |s, cx| {
@@ -2121,11 +2118,151 @@ fn answers_the_agents_questions_from_the_keyboard(cx: &mut TestAppContext) {
     });
     d.wait("the second question", 30, |d| d.read(|s| s.waiting_ask().is_some()));
     d.settle();
+    assert!(card_focused(&mut d));
     d.keys("escape");
+    d.settle();
+    d.keys("tab");
+    d.keys("h i escape");
+    d.settle();
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.composer.update(cx, |c, cx| c.focus(window, cx))));
+    d.keys("escape");
+    std::thread::sleep(Duration::from_millis(300));
+    d.settle();
+    assert!(d.read(|s| s.waiting_ask().is_some() && s.current_thread().unwrap().state.busy()), "escape answered or dropped the question");
+    // The Skip button still does, without also stopping the agent.
+    d.act(|s, cx| {
+        let (thread, id) = s.waiting_ask().map(|(t, a)| (t, a.id)).unwrap();
+        s.reply(thread, id, true, cx);
+    });
     let said = |s: &Workspace| s.current_thread().unwrap().blocks.iter().any(|b| matches!(b, Block::Text(t) if t.contains("decline")));
     d.wait("the agent to hear it was skipped", 30, |d| d.read(said));
     let stopped = d.read(|s| s.current_thread().unwrap().blocks.iter().any(|b| matches!(b, Block::Notice(n) if n == "Stopped")));
     assert!(!stopped, "skipping isn't stopping");
+    let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// The answers the last settled questions show in the transcript.
+fn answers_shown(s: &Workspace) -> Option<Vec<(String, String)>> {
+    s.current_thread()?.blocks.iter().rev().find_map(|b| match b {
+        crate::model::Block::Ask(a) => match &a.outcome {
+            Some(crate::model::AskOutcome::Answered(answers)) => Some(answers.clone()),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A set of questions comes one at a time: a pick shows for a beat and brings
+/// the next, several are picked and gone on from, a question can be gone back
+/// to, and a required one holds the answers until it's given.
+#[gpui::test]
+fn asks_several_questions_one_at_a_time(cx: &mut TestAppContext) {
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let mut d = boot(cx, &config);
+    d.settle();
+    let ws = d.ws.clone();
+    let say = |d: &mut Driver, text: &str| {
+        let text = text.to_string();
+        d.cx.update(|window, cx| {
+            ws.update(cx, |s, cx| {
+                s.composer.update(cx, |c, cx| c.set_value(text, window, cx));
+                s.submit(&super::Submit, window, cx);
+            })
+        })
+    };
+    let later = |d: &mut Driver, ms: u64| {
+        d.cx.executor().advance_clock(Duration::from_millis(ms));
+        d.settle();
+    };
+    let page = |d: &mut Driver| d.read(|s| s.ask_position().map(|(_, _, p, _)| p));
+    let picks = |d: &mut Driver, field: &'static str| d.read(|s| s.waiting_ask().unwrap().1.picks.get(field).cloned().unwrap_or_default());
+    say(&mut d, "ask me several questions");
+    d.wait("the questions", 30, |d| d.read(|s| s.waiting_ask().is_some()));
+    d.settle();
+
+    // Keys meant for the composer a moment ago don't answer it.
+    d.keys("enter");
+    d.keys("2");
+    assert!(picks(&mut d, "question_0").is_empty(), "a question just arrived was answered");
+    later(&mut d, 1000);
+
+    // A number takes its choice, which shows for a beat before the next question.
+    d.keys("2");
+    assert_eq!((page(&mut d), picks(&mut d, "question_0")), (Some(0), vec!["SQLite".to_string()]));
+    later(&mut d, 150);
+    assert_eq!(page(&mut d), Some(1));
+    // Back, and a click on another.
+    d.keys("cmd-[");
+    assert_eq!(page(&mut d), Some(0));
+    later(&mut d, 1000);
+    d.press("ask-choice-0");
+    assert_eq!(picks(&mut d, "question_0"), vec!["Postgres".to_string()]);
+    later(&mut d, 150);
+    assert_eq!(page(&mut d), Some(1));
+
+    // Several: each click ticks one, and the typed answer goes with them.
+    later(&mut d, 1000);
+    d.press("ask-choice-0");
+    d.press("ask-choice-2");
+    later(&mut d, 150);
+    assert_eq!((page(&mut d), picks(&mut d, "question_1")), (Some(1), vec!["Tests".to_string(), "Types".to_string()]));
+    d.keys("tab");
+    d.keys("d o c s");
+    assert_eq!(picks(&mut d, "question_1").len(), 2);
+    // Up from the field's first line is back at the choices, and Esc only leaves the field.
+    d.keys("up");
+    assert_eq!(d.read(|s| s.ask_position().map(|(_, _, _, c)| c)), Some(2));
+    d.keys("down");
+    d.keys("escape");
+    assert!(d.cx.update(|window, cx| ws.read(cx).ask_focus.is_focused(window)));
+    d.keys("enter");
+    assert_eq!(page(&mut d), Some(2));
+
+    // Skipped over by its dash; the last is required.
+    later(&mut d, 1000);
+    d.press("ask-dash-3");
+    assert_eq!(page(&mut d), Some(3));
+    d.keys("enter");
+    assert!(d.read(|s| s.waiting_ask().is_some() && !s.ask_errors.is_empty()), "sent without its required answer");
+    d.keys("a p i enter");
+    assert_eq!(
+        d.read(answers_shown),
+        Some(vec![
+            ("Database".into(), "Postgres (Recommended)".into()),
+            ("Checks".into(), "Tests, Types".into()),
+            ("Other".into(), "docs".into()),
+            ("Name".into(), "api".into()),
+        ])
+    );
+    later(&mut d, 1000);
+    assert!(d.cx.debug_bounds("composer").is_some() && d.cx.debug_bounds("ask-dock").is_none(), "the composer is back");
+
+    // A message being written stays under a folded question, and is there after it.
+    d.wait("the turn to end", 30, |d| d.read(|s| !s.current_thread().unwrap().state.busy()));
+    say(&mut d, "another question");
+    d.cx.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            s.composer.update(cx, |c, cx| {
+                c.set_value("half a thought", window, cx);
+                c.focus(window, cx)
+            })
+        })
+    });
+    d.wait("the next question", 30, |d| d.read(|s| s.waiting_ask().is_some()));
+    later(&mut d, 1000);
+    assert!(d.cx.debug_bounds("composer").is_some() && d.cx.debug_bounds("ask-dock").is_none());
+    d.press("ask-fold");
+    later(&mut d, 1000);
+    assert!(d.cx.debug_bounds("composer").is_none() && d.cx.debug_bounds("ask-dock").is_some());
+    d.press("ask-skip");
+    later(&mut d, 1000);
+    assert!(d.read(|s| s.waiting_ask().is_none()));
+    let draft = d.cx.update(|window, cx| {
+        let composer = ws.read(cx).composer.read(cx);
+        (composer.value().to_string(), gpui::Focusable::focus_handle(composer, cx).is_focused(window))
+    });
+    assert_eq!(draft, ("half a thought".to_string(), true));
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
 }
 
