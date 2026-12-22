@@ -175,6 +175,25 @@ def turn(rid, session, prompt, cwd):
         say(session, "agent_message_chunk", "Handed that to a review thread; it will wake me when it's done." if ok else "The hand-off failed: " + text)
         return finish(rid, session)
 
+    if "several questions" in prompt.lower() and client["forms"]:
+        # A set of them: pick one, pick many, yes or no, and a required name.
+        def own(n):
+            return {"type": "string", "title": "Other", "description": "Type your own answer (optional)."}
+        answer = ask("elicitation/create", {"sessionId": session, "mode": "form", "message": "Before I start on the service, a few questions.",
+                                            "requestedSchema": {"type": "object", "required": ["question_3"], "properties": {
+                                                "question_0": {"type": "string", "title": "Database", "description": "Which database should the service use?", "oneOf": [
+                                                    {"const": "Postgres", "title": "Postgres (Recommended)", "description": "Relational, and what the other services run on"},
+                                                    {"const": "SQLite", "title": "SQLite", "description": "One file, nothing to run"},
+                                                    {"const": "Redis", "title": "Redis", "description": "In memory, for a cache"}]},
+                                                "question_0_custom": own(0),
+                                                "question_1": {"type": "array", "title": "Checks", "description": "Which checks should run before a merge?", "items": {"anyOf": [
+                                                    {"const": "Tests", "title": "Tests"}, {"const": "Lint", "title": "Lint"}, {"const": "Types", "title": "Types"}]}},
+                                                "question_1_custom": own(1),
+                                                "question_2": {"type": "boolean", "title": "Deploy", "description": "Deploy it when the checks pass?"},
+                                                "question_3": {"type": "string", "title": "Name", "description": "What should the service be called?"}}}})
+        say(session, "agent_message_chunk", "Answer: " + json.dumps(answer, sort_keys=True))
+        return finish(rid, session)
+
     if "question" in prompt.lower() and client["forms"]:
         # Asked the way the Claude adapter forwards AskUserQuestion: one pick-one
         # question and its free-text "Other" companion.
