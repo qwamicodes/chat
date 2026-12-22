@@ -97,9 +97,19 @@ pub(super) fn guess(message: &str) -> String {
     tidy(&format!("{kind}-{slug}")).unwrap_or_else(|| format!("{kind}-change"))
 }
 
+/// A name from a commit message or PR title: `feat(auth): add login` becomes
+/// `feat-login`. `None` for an empty one.
+pub(super) fn name_for(message: &str) -> Option<String> {
+    let subject = message.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let kind = subject.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default().to_lowercase();
+    let Some((_, rest)) = subject.split_once(": ").filter(|_| TYPES.contains(&kind.as_str())) else { return Some(guess(subject)) };
+    let words: Vec<String> = rest.to_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() > 1 && !FILLER.contains(w)).take(5).map(str::to_owned).collect();
+    tidy(&format!("{kind}-{}", words.join("-"))).or_else(|| Some(format!("{kind}-change")))
+}
+
 /// A branch name in the expected shape, from an agent's reply or a guess:
 /// lowercase words joined by hyphens, starting with a known kind, nothing else.
-fn tidy(reply: &str) -> Option<String> {
+pub(super) fn tidy(reply: &str) -> Option<String> {
     let line = reply.lines().map(str::trim).find(|l| !l.is_empty())?;
     let line = line.trim_matches(|c: char| c == '`' || c == '"' || c == '\'' || c == '.');
     let mut name = String::new();
@@ -383,7 +393,7 @@ impl Workspace {
 
     /// Start a thread working in `dir`, the checkout of thread `beside`, in
     /// its project, and show it. Its id; `None` if that project is gone.
-    fn start_beside(&mut self, beside: usize, dir: &Path, cx: &mut Context<Self>) -> Option<usize> {
+    pub(super) fn start_beside(&mut self, beside: usize, dir: &Path, cx: &mut Context<Self>) -> Option<usize> {
         let project = self.projects.iter().position(|p| p.threads.iter().any(|t| t.id == beside))?;
         if project != self.project {
             self.select_project(project, cx);
@@ -434,7 +444,7 @@ impl Workspace {
     }
 
     /// What Git last said about checkout `dir`, else about the folder on show.
-    fn snapshot_of(&self, dir: &Path) -> Option<&git::Snapshot> {
+    pub(super) fn snapshot_of(&self, dir: &Path) -> Option<&git::Snapshot> {
         let seen = self.git_snapshots.values().filter_map(|s| s.as_ref().ok());
         seen.into_iter().find(|s| super::git_panel::same_dir(&s.root, dir)).or(self.git_snapshot())
     }
@@ -629,6 +639,14 @@ mod tests {
         assert_eq!(guess("update the README for setup"), "docs-readme-setup");
         // A pasted issue is named from its first line.
         assert_eq!(guess("Login button does nothing\n\nSteps: open the app, tap login, wait forever, then crash"), "feat-login-button-does-nothing");
+    }
+
+    #[test]
+    fn names_a_branch_from_a_commit_message() {
+        assert_eq!(super::name_for("feat(auth): add a login form\n\n- why: x").as_deref(), Some("feat-login-form"));
+        assert_eq!(super::name_for("fix!: `Cart` total in the drawer").as_deref(), Some("fix-cart-total-drawer"));
+        assert_eq!(super::name_for("the pin sheet fails").as_deref(), Some("fix-pin-sheet-fails"));
+        assert_eq!(super::name_for("  "), None);
     }
 
     #[test]
