@@ -126,8 +126,9 @@ fn merge_prompt(with: &str, files: &[String]) -> String {
         "Updating Chat stopped: merging `{with}` into this branch conflicts, and the merge was undone.\n\n\
 Conflicting files:\n{}\n\n\
 Please run `git merge {with}` here and settle each conflict so both sides' work is kept. Check the code builds and its tests pass, \
-then commit the merge with Git's own message. Don't push, and don't drop either side's changes to make it fit: if two can't both \
-stay, ask me. Tell me how you settled each file, and I'll build again from the rail.",
+then commit the merge with Git's own message and push this branch to the remote it tracks, never to `{with}` and never by force. \
+A test that fails the same way without the merge needn't hold it up, but name it; if the merge broke something you can't fix, \
+don't commit or push. Don't drop either side's changes to make it fit: if two can't both stay, ask me before committing. Tell me how you settled each file, and I'll build again from the rail.",
         files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
     )
 }
@@ -454,7 +455,9 @@ mod tests {
         let err = merge_chat(&repo).unwrap_err();
         let super::Stopped::Conflict { with, files } = err else { panic!("{err:?}") };
         assert_eq!((with.as_str(), files.as_slice()), ("upstream/main", &["a.txt".to_string()][..]));
-        assert!(super::merge_prompt(&with, &files).contains("- a.txt"));
+        let prompt = super::merge_prompt(&with, &files);
+        assert!(prompt.contains("- a.txt"));
+        assert!(prompt.contains("push this branch to the remote it tracks, never to `upstream/main`"), "{prompt}");
         assert_eq!(std::fs::read_to_string(mine.join("a.txt")).unwrap(), "mine\n", "left as it was");
         assert_eq!(git::conflicted(&mine), 0);
         let _ = std::fs::remove_dir_all(chat.parent().unwrap().parent().unwrap());
