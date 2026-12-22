@@ -300,6 +300,14 @@ pub enum AskOutcome {
     Dismissed,
 }
 
+/// One question as the dock asks it, by place in `Ask::questions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AskPage {
+    pub question: usize,
+    /// The question whose text field takes a typed answer here.
+    pub input: Option<usize>,
+}
+
 impl Ask {
     /// How a question is named in its answer: its label, else its prompt, else its key.
     pub fn label(question: &Question) -> String {
@@ -332,30 +340,59 @@ impl Ask {
     pub fn replies(&self, typed: impl Fn(&str) -> String) -> Result<Vec<(String, Reply)>, String> {
         let mut replies = Vec::new();
         for q in &self.questions {
-            let picks = self.picks.get(&q.field).cloned().unwrap_or_default();
-            let reply = match &q.kind {
-                QuestionKind::Single(_) => picks.into_iter().next().map(Reply::Text),
-                QuestionKind::Multi(_) => (!picks.is_empty()).then_some(Reply::Picks(picks)),
-                QuestionKind::Yes => picks.first().map(|p| Reply::Yes(p == "true")),
-                QuestionKind::Text => Some(typed(&q.field).trim().to_string()).filter(|t| !t.is_empty()).map(Reply::Text),
-                QuestionKind::Number { integer } => {
-                    let text = typed(&q.field).trim().to_string();
-                    if text.is_empty() {
-                        None
-                    } else if *integer {
-                        Some(Reply::Integer(text.parse().map_err(|_| format!("{} needs a whole number", Self::label(q)))?))
-                    } else {
-                        Some(Reply::Number(text.parse().map_err(|_| format!("{} needs a number", Self::label(q)))?))
-                    }
-                }
-            };
-            match reply {
+            match self.reply_to(q, &typed)? {
                 Some(reply) => replies.push((q.field.clone(), reply)),
-                None if q.required => return Err(format!("{} needs an answer", Self::label(q))),
+                // The answer typed instead of picking one stands in for it.
+                None if q.required && self.custom_for(q).is_none_or(|c| typed(&c.field).trim().is_empty()) => {
+                    return Err(format!("{} needs an answer", Self::label(q)));
+                }
                 None => {}
             }
         }
         Ok(replies)
+    }
+    /// The reply to one question, if it has one yet; `Err` names a number that isn't one.
+    pub fn reply_to(&self, q: &Question, typed: impl Fn(&str) -> String) -> Result<Option<Reply>, String> {
+        let picks = self.picks.get(&q.field).cloned().unwrap_or_default();
+        Ok(match &q.kind {
+            QuestionKind::Single(_) => picks.into_iter().next().map(Reply::Text),
+            QuestionKind::Multi(_) => (!picks.is_empty()).then_some(Reply::Picks(picks)),
+            QuestionKind::Yes => picks.first().map(|p| Reply::Yes(p == "true")),
+            QuestionKind::Text => Some(typed(&q.field).trim().to_string()).filter(|t| !t.is_empty()).map(Reply::Text),
+            QuestionKind::Number { integer } => {
+                let text = typed(&q.field).trim().to_string();
+                if text.is_empty() {
+                    None
+                } else if *integer {
+                    Some(Reply::Integer(text.parse().map_err(|_| format!("{} needs a whole number", Self::label(q)))?))
+                } else {
+                    Some(Reply::Number(text.parse().map_err(|_| format!("{} needs a number", Self::label(q)))?))
+                }
+            }
+        })
+    }
+    /// The text field that takes an answer of one's own to a question with
+    /// choices: Claude's come as `question_0` and `question_0_custom`.
+    fn custom_for(&self, q: &Question) -> Option<&Question> {
+        let choices = matches!(q.kind, QuestionKind::Single(_) | QuestionKind::Multi(_) | QuestionKind::Yes);
+        self.questions
+            .iter()
+            .find(|c| choices && c.kind == QuestionKind::Text && c.field.strip_suffix("_custom") == Some(q.field.as_str()))
+    }
+    /// The questions as they're asked one at a time, each with the field its
+    /// typed answer goes in: its own, or for choices, their companion's.
+    pub fn pages(&self) -> Vec<AskPage> {
+        let at = |q: &Question| self.questions.iter().position(|o| o.field == q.field);
+        let customs: Vec<usize> = self.questions.iter().filter_map(|q| self.custom_for(q)).filter_map(at).collect();
+        self.questions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !customs.contains(i))
+            .map(|(i, q)| {
+                let typed = matches!(q.kind, QuestionKind::Text | QuestionKind::Number { .. });
+                AskPage { question: i, input: if typed { Some(i) } else { self.custom_for(q).and_then(at) } }
+            })
+            .collect()
     }
     /// The answers as they read in the transcript once sent.
     pub fn shown(&self, replies: &[(String, Reply)]) -> Vec<(String, String)> {
@@ -1450,6 +1487,33 @@ mod tests {
         assert_eq!(t.last_active(), Some(5_000));
         t.state = ThreadState::Running;
         assert!(t.last_active().unwrap() > 5_000);
+    }
+
+    #[test]
+    fn questions_are_asked_a_page_at_a_time() {
+        let q = |field: &str, kind: QuestionKind, required: bool| Question { field: field.into(), title: None, prompt: None, kind, required };
+        let choices = || vec![crate::agent::Pick { value: "a".into(), label: "A".into(), description: None }];
+        let mut ask = Ask {
+            id: 1,
+            message: String::new(),
+            questions: vec![
+                q("question_0", QuestionKind::Single(choices()), true),
+                q("question_0_custom", QuestionKind::Text, false),
+                q("name", QuestionKind::Text, false),
+                q("name_custom", QuestionKind::Text, false),
+                q("sure", QuestionKind::Yes, false),
+            ],
+            picks: Default::default(),
+            outcome: None,
+        };
+        let page = |question, input| AskPage { question, input };
+        assert_eq!(ask.pages(), vec![page(0, Some(1)), page(2, Some(2)), page(3, Some(3)), page(4, None)]);
+        // An answer of one's own answers a required question; blank doesn't.
+        assert!(ask.replies(|_| " ".into()).is_err());
+        let own = ask.replies(|f| if f == "question_0_custom" { "mine".into() } else { String::new() }).unwrap();
+        assert_eq!(own, vec![("question_0_custom".to_string(), Reply::Text("mine".into()))]);
+        ask.toggle("question_0", "a");
+        assert_eq!(ask.replies(|_| String::new()).unwrap(), vec![("question_0".to_string(), Reply::Text("a".into()))]);
     }
 
     fn edit(id: &str, status: Status, old: &str, new: &str) -> Event {
