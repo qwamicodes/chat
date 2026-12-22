@@ -6,6 +6,7 @@ pub mod copy;
 pub mod editors;
 pub mod git;
 pub mod git_watch;
+pub mod github;
 pub mod graph;
 pub mod icons;
 pub mod lsp;
