@@ -41,12 +41,16 @@ pub(super) struct Toast {
 pub(super) enum ToastAction {
     /// Open the Git output tab for this folder.
     GitOutput(PathBuf),
+    /// Have an agent settle the conflict syncing the stack at this checkout
+    /// ran into, by what it's told.
+    ResolveStack { root: PathBuf, prompt: String },
 }
 
 impl ToastAction {
     fn label(&self) -> &'static str {
         match self {
             ToastAction::GitOutput(_) => "View output",
+            ToastAction::ResolveStack { .. } => "Resolve with agent",
         }
     }
 }
@@ -128,6 +132,7 @@ impl Workspace {
         self.toast = None;
         match action {
             ToastAction::GitOutput(folder) => self.open(TabKind::GitOutput(folder), cx),
+            ToastAction::ResolveStack { root, prompt } => self.resolve_stack(&root, prompt, cx),
         }
         cx.notify();
     }

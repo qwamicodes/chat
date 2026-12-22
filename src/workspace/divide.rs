@@ -3,8 +3,12 @@
 //! can propose the groups and write their messages; lines move between
 //! groups by selecting them and pressing a group's number. See
 //! `git::divide` for how a commit is made from picked lines.
+//!
+//! The groups go on branches, one on top of the other, and by default become
+//! a stack of small pull requests: see `stack_view` for that side of the tab.
 use super::ui::*;
 use super::*;
+use crate::git;
 use crate::git::divide::{self as core, Changes, FileKind, LineKey, Plan, Row};
 use gpui::{KeyDownEvent, ListSizingBehavior, UniformListScrollHandle, uniform_list};
 use gpui_component::{
@@ -47,13 +51,24 @@ pub(super) struct Divide {
     pub picked: BTreeSet<u64>,
     /// The group a ⇧-click picks from, by place.
     group_anchor: Option<usize>,
-    suggesting: Option<Task<()>>,
+    pub(super) suggesting: Option<Task<()>>,
     /// Ask the agent for groups once the changes are read: set on opening
     /// while no group has a message yet.
     suggest_after_read: bool,
     writing: HashMap<u64, Task<()>>,
     breaking: HashMap<u64, Task<()>>,
-    committing: bool,
+    pub committing: bool,
+    /// Where a stack's branches are pushed, once GitHub has said.
+    pub target: Option<Result<crate::github::Target, String>>,
+    pub targeting: Option<Task<()>>,
+    /// What a stack made now would sit on, as of the last read.
+    pub footing: Option<Result<git::stack::Footing, String>>,
+    /// The stack's branches are being pushed and its pull requests opened.
+    pub publishing: bool,
+    /// Why publishing the last stack stopped.
+    pub publish_error: Option<String>,
+    /// Suggested groups with too many files, for the agent to break down.
+    large: Vec<u64>,
     pub focus: FocusHandle,
     list: UniformListScrollHandle,
 }
@@ -149,18 +164,24 @@ fn digest(changes: &Changes, only: Option<&BTreeSet<LineKey>>) -> (String, Vec<V
     (text, numbered, by_file)
 }
 
-fn suggest_prompt(digest: &str, rules: Option<&str>, by_file: bool) -> String {
+fn suggest_prompt(digest: &str, rules: Option<&str>, template: Option<&str>, by_file: bool) -> String {
     let rules = match rules {
-        Some(rules) => format!("Write each message following these rules exactly (ignore anything they say about staging or replies):\n<rules>\n{rules}\n</rules>"),
-        None => "Write each message in Conventional Commits form: `type(scope): summary`, imperative, lowercase, no period, at most 72 characters; a body after a blank line only when the subject can't carry the why.".into(),
+        Some(rules) => format!("Write each commit message, and each pull request's title and body, following these rules exactly (ignore anything they say about staging or replies):\n<rules>\n{rules}\n</rules>"),
+        None => "Write each commit message in Conventional Commits form: `type(scope): summary`, imperative, lowercase, no period, at most 72 characters; a body after a blank line only when the subject can't carry the why. Write each pull request's title the same way, and its body as a sentence or two on what it does and why, then a short list of the changes.".into(),
     };
+    let template = template.map(|t| format!("\nLay each pull request's body out by this template, leaving out sections with nothing to say:\n<template>\n{t}\n</template>")).unwrap_or_default();
     let unit = if by_file { "Each numbered item is a whole file; there are too many lines to split files." } else { "Each numbered item is one changed line (+ added, - removed) or a whole file." };
     format!(
-        "Split these uncommitted changes into separate, focused commits, so each can be reverted without touching the others. \
-{unit} Put every numbered item in exactly one group. Keep a line removed and the line that replaced it together. \
-Order the groups so nothing depends on a later one: a group that uses what another adds comes after it. \
-{rules}\n\nAnswer from the changes alone; don't run tools or read files. Reply with JSON only, no code fences, shaped like \
-{{\"groups\":[{{\"message\":\"feat: ...\",\"items\":[1,2,\"5-9\"]}}]}}.\n\n<changes>\n{digest}</changes>"
+        "Split these uncommitted changes into a stack of small pull requests that are easy to review, each a branch holding small, focused commits. \
+{unit} Put every numbered item in exactly one commit, and every commit on exactly one branch. Keep a line removed and the line that replaced it together. \
+Each branch is about one feature, fix or other purpose, with related commits together, and changes at most {MAX_FILES} files, not counting lockfiles and generated files. \
+Don't split what only makes sense together just to have more branches; one branch is fine for one small change. \
+Each branch is stacked on the one before it, so order branches, and commits within them, so nothing depends on a later one: what uses something another adds comes after it. \
+Name each branch with one of feat, fix, docs, refactor, perf, test, build, ci, chore, style, revert, then two to five lowercase words, all joined by hyphens, at most 50 characters, like feat-user-authentication. \
+Never claim something was tested unless the changes show it. \
+{rules}{template}\n\nAnswer from the changes alone; don't run tools or read files. Reply with JSON only, no code fences, shaped like \
+{{\"branches\":[{{\"name\":\"feat-user-authentication\",\"title\":\"feat: ...\",\"body\":\"...\",\"groups\":[{{\"message\":\"feat: ...\",\"items\":[1,2,\"5-9\"]}}]}}]}}, \
+where each group is a commit.\n\n<changes>\n{digest}</changes>"
     )
 }
 
@@ -181,11 +202,65 @@ Keep a line removed and the line that replaced it together. Order the groups so 
     )
 }
 
+/// The most files a branch of a stack changes, as far as that can be helped.
+pub(super) const MAX_FILES: usize = 15;
+
+/// Whether a file doesn't count towards `MAX_FILES`: nobody reviews it.
+pub(super) fn uncounted(path: &str) -> bool {
+    generated(Path::new(path))
+}
+
+fn files_in(keys: &BTreeSet<LineKey>) -> usize {
+    keys.iter().map(|k| k.path.as_str()).filter(|p| !uncounted(p)).collect::<HashSet<_>>().len()
+}
+
+/// Name the branches that have no name yet from their first commit's message.
+pub(super) fn name_branches(plan: &mut Plan) {
+    for i in 0..plan.branches.len() {
+        if !plan.branches[i].name.trim().is_empty() {
+            continue;
+        }
+        let id = plan.branches[i].id;
+        let Some(name) = plan.on_branch(id).find_map(|g| super::branch_prompt::name_for(&g.message)) else { continue };
+        let free = (1..).map(|n| if n == 1 { name.clone() } else { format!("{name}-{n}") }).find(|n| plan.branches.iter().all(|b| b.name != *n));
+        plan.branches[i].name = free.unwrap_or(name);
+    }
+}
+
+/// Branches small enough to review, each with a name.
+fn tidy_branches(plan: &mut Plan) {
+    plan.split_large(MAX_FILES, uncounted);
+    name_branches(plan);
+}
+
+/// A branch as the agent suggests it: its groups' messages, and their items by number.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Suggested {
+    name: String,
+    title: String,
+    body: String,
+    groups: Vec<(String, Vec<usize>)>,
+}
+
+/// The branches in the agent's reply. One that only lists groups is one branch.
+fn read_branches(reply: &str) -> Option<Vec<Suggested>> {
+    let value: serde_json::Value = serde_json::from_str(reply.get(reply.find('{')?..=reply.rfind('}')?)?).ok()?;
+    let Some(branches) = value.get("branches").and_then(|b| b.as_array()) else {
+        return Some(vec![Suggested { groups: read_groups(reply)?, ..Default::default() }]);
+    };
+    let text = |b: &serde_json::Value, key: &str| b.get(key).and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+    let read = branches.iter().map(|b| Suggested { name: text(b, "name"), title: text(b, "title"), body: text(b, "body"), groups: groups_of(b).unwrap_or_default() });
+    Some(read.filter(|b| !b.groups.is_empty()).collect())
+}
+
 /// The groups in the agent's reply, as item numbers.
 fn read_groups(reply: &str) -> Option<Vec<(String, Vec<usize>)>> {
     let start = reply.find('{')?;
     let end = reply.rfind('}')?;
-    let value: serde_json::Value = serde_json::from_str(&reply[start..=end]).ok()?;
+    groups_of(&serde_json::from_str(&reply[start..=end]).ok()?)
+}
+
+fn groups_of(value: &serde_json::Value) -> Option<Vec<(String, Vec<usize>)>> {
     let mut out = Vec::new();
     for group in value.get("groups")?.as_array()? {
         let message = group.get("message").and_then(|m| m.as_str()).unwrap_or_default().trim().to_string();
@@ -265,6 +340,12 @@ impl Workspace {
                     writing: HashMap::new(),
                     breaking: HashMap::new(),
                     committing: false,
+                    target: None,
+                    targeting: None,
+                    footing: None,
+                    publishing: false,
+                    publish_error: None,
+                    large: Vec::new(),
                     focus: cx.focus_handle(),
                     list: UniformListScrollHandle::new(),
                 },
@@ -277,6 +358,7 @@ impl Workspace {
         {
             state.suggest_after_read = true;
         }
+        self.find_stack_target(&root, cx);
         self.read_divide(root.clone(), cx);
         self.open(TabKind::Divide(root), cx);
     }
@@ -289,7 +371,8 @@ impl Workspace {
         }
     }
 
-    fn read_divide(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn read_divide(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let base = self.stack_base(&root);
         let Some(state) = self.divides.get_mut(&root) else { return };
         if state.reading.is_some() {
             state.reread = true;
@@ -302,6 +385,8 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     let changes = core::changes(&job)?;
+                    let base = base.or_else(|| git::stack::default_branch(&job, None)).unwrap_or_else(|| "main".into());
+                    let footing = git::stack::footing(&job, &base);
                     // Coloured off the UI thread, as the turn diff is.
                     let parsed: Vec<(PathBuf, Option<syntax::Parsed>, Option<syntax::Parsed>)> = changes
                         .files
@@ -312,17 +397,19 @@ impl Workspace {
                             Some((f.path.clone(), syntax::parse_text(&name, old, tab), syntax::parse_text(&name, new, tab)))
                         })
                         .collect();
-                    Ok::<_, String>((changes, parsed))
+                    Ok::<_, String>((changes, parsed, footing))
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.reading = None;
                 match read {
-                    Ok((changes, parsed)) => {
+                    Ok((changes, parsed, footing)) => {
+                        state.footing = Some(footing);
                         let rc = |p: Option<syntax::Parsed>| p.map(|p| Rc::new(syntax::Highlights::from(p)));
                         state.colours = parsed.into_iter().map(|(path, old, new)| (path, (rc(old), rc(new)))).collect();
                         state.dropped += state.plan.reconcile(&changes);
+                        name_branches(&mut state.plan);
                         // Selected lines that are gone can't be moved.
                         let now: HashSet<&LineKey> = changes.keys().collect();
                         state.selected.retain(|k| now.contains(k));
@@ -353,12 +440,12 @@ impl Workspace {
         }
     }
 
-    fn divide_mut(&mut self, root: &Path) -> Option<&mut Divide> {
+    pub(super) fn divide_mut(&mut self, root: &Path) -> Option<&mut Divide> {
         self.divides.get_mut(root)
     }
 
     /// Save the plan and redraw, after any change to it.
-    fn divide_changed(&mut self, root: &Path, cx: &mut Context<Self>) {
+    pub(super) fn divide_changed(&mut self, root: &Path, cx: &mut Context<Self>) {
         if let Some(state) = self.divides.get(root) {
             state.plan.save(root);
         }
@@ -393,6 +480,10 @@ impl Workspace {
         let Some(state) = self.divide_mut(root) else { return };
         state.open = id;
         state.anchor = None;
+        if id.is_some() {
+            self.stack_editing = None;
+        }
+        let Some(state) = self.divide_mut(root) else { return };
         let message = id.and_then(|id| state.plan.groups.iter().find(|g| g.id == id)).map(|g| g.message.clone()).unwrap_or_default();
         self.divide_editing = id.map(|id| (root.to_path_buf(), id));
         self.divide_message.update(cx, |input, cx| input.set_value(message, window, cx));
@@ -414,7 +505,7 @@ impl Workspace {
     }
 
     /// Whether an agent is at work in `root`, when nothing may be committed.
-    fn agent_working_in(&self, root: &Path) -> bool {
+    pub(super) fn agent_working_in(&self, root: &Path) -> bool {
         self.projects.iter().enumerate().any(|(p, project)| {
             project.threads.iter().any(|t| t.is_active() && self.thread_checkout(p, t).is_some_and(|dir| super::git_panel::same_dir(&dir, root)))
         })
@@ -433,31 +524,42 @@ impl Workspace {
         let (key, root, dir) = (root.to_path_buf(), root.to_path_buf(), root.to_path_buf());
         let task = cx.spawn(async move |this, cx| {
             let (text, numbered, by_file) = digest(&changes, None);
-            let prompt = suggest_prompt(&text, rules.as_deref(), by_file);
+            let prompt = suggest_prompt(&text, rules.as_deref(), git::stack::pr_template(&dir).as_deref(), by_file);
             let reply = cx.background_executor().spawn(crate::agent::ask_once(spec, dir, prompt, Vec::new())).await;
             let _ = this.update(cx, |s, cx| {
                 let Some(state) = s.divides.get_mut(&root) else { return };
                 state.suggesting = None;
-                let groups = reply.as_deref().ok().and_then(read_groups);
-                let Some(groups) = groups.filter(|g| !g.is_empty()) else {
+                let branches = reply.as_deref().ok().and_then(read_branches);
+                let Some(branches) = branches.filter(|b| !b.is_empty()) else {
                     let why = reply.err().unwrap_or_else(|| "The agent's reply wasn't a list of groups.".into());
                     s.show_toast("Couldn't suggest groups", Some(why.into()), None, cx);
                     cx.notify();
                     return;
                 };
-                let undo = state.plan.undo.take();
+                let (undo, stack) = (state.plan.undo.take(), state.plan.stack.take());
                 state.plan = Plan::default();
-                state.plan.undo = undo;
-                for (message, items) in groups {
-                    let i = state.plan.add_group(message);
-                    let keys: Vec<LineKey> = items.iter().filter_map(|n| numbered.get(n.wrapping_sub(1))).flatten().cloned().collect();
-                    state.plan.assign(&keys, Some(i));
+                (state.plan.undo, state.plan.stack) = (undo, stack);
+                for branch in branches {
+                    state.plan.add_branch(super::branch_prompt::tidy(&branch.name).unwrap_or_default());
+                    if let Some(b) = state.plan.branches.last_mut() {
+                        (b.title, b.body) = (branch.title, branch.body);
+                    }
+                    for (message, items) in branch.groups {
+                        let i = state.plan.add_group(message);
+                        let keys: Vec<LineKey> = items.iter().filter_map(|n| numbered.get(n.wrapping_sub(1))).flatten().cloned().collect();
+                        state.plan.assign(&keys, Some(i));
+                    }
                 }
                 state.plan.groups.retain(|g| !g.keys.is_empty());
+                state.plan.prune_branches();
+                tidy_branches(&mut state.plan);
+                state.large = state.plan.groups.iter().filter(|g| files_in(&g.keys) > MAX_FILES).map(|g| g.id).collect();
                 state.selected.clear();
                 let first = state.plan.groups.first().map(|g| g.id);
                 let note = if by_file { Some("There were too many lines to split, so whole files were grouped.".into()) } else { None };
-                s.show_notice(super::toast::ToastKind::Success, "Groups suggested", note, None, cx);
+                let title = format!("Suggested {} branch{}", state.plan.branches.len(), if state.plan.branches.len() == 1 { "" } else { "es" });
+                s.stack_editing = None;
+                s.show_notice(super::toast::ToastKind::Success, title, note, None, cx);
                 // Opened on the next frame, which has the window the message box needs.
                 s.divide_open_pending = Some((root.clone(), first));
                 s.divide_changed(&root, cx);
@@ -467,6 +569,14 @@ impl Workspace {
             state.suggesting = Some(task);
         }
         cx.notify();
+    }
+
+    /// Have the agent break down the suggested groups that change too many files.
+    pub(super) fn divide_break_down_large(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let large = self.divides.get_mut(root).map(|s| std::mem::take(&mut s.large)).unwrap_or_default();
+        for id in large {
+            self.divide_break_down(root, id, window, cx);
+        }
     }
 
     /// Have the agent split group `id` into smaller groups, in its place.
@@ -511,6 +621,7 @@ impl Workspace {
                     s.divide_changed(&root, cx);
                     return;
                 }
+                tidy_branches(&mut state.plan);
                 state.picked.remove(&id);
                 state.selected.clear();
                 let open = state.open == Some(id);
@@ -645,6 +756,7 @@ impl Workspace {
                 state.committing = false;
                 let committed: HashSet<u64> = done.iter().map(|(id, _)| *id).collect();
                 state.plan.groups.retain(|g| !committed.contains(&g.id));
+                state.plan.prune_branches();
                 state.picked.retain(|id| !committed.contains(id));
                 state.group_anchor = None;
                 if let (Some((before, index)), Some((_, last))) = (undo, done.last())
@@ -923,18 +1035,21 @@ impl Workspace {
         panel = panel.child(
             row()
                 .gap_2()
-                .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Divide & commit"))
+                .child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).child("Divide & commit"))
+                .child(div().flex_1())
                 .child(
                     Button::new("divide-suggest")
                         .xsmall()
                         .ghost()
                         .icon(IconName::Bot)
                         .loading(suggesting)
-                        .label(if suggesting { "Suggesting…" } else { "Suggest groups" })
-                        .tooltip("Have the agent group every change and write the messages. Replaces the groups here.")
+                        .label(if suggesting { "Suggesting…" } else { "Suggest" })
+                        .tooltip("Have the agent split every change into branches and commits, and write the messages and pull requests. Replaces what's here.")
                         .on_click(cx.listener(move |s, _, _, cx| s.divide_suggest(&sr, cx))),
                 ),
         );
+        panel = panel.child(self.stack_base_row(colors, root, state, cx));
+        panel = panel.children(self.stack_banner(colors, root, state, busy, cx));
         if state.dropped > 0 {
             let dr = r(root);
             panel = panel.child(
@@ -974,7 +1089,14 @@ impl Workspace {
                     ),
             );
         }
+        panel = panel.children(self.stack_below(colors, state));
+        let mut branches = state.plan.branches.iter().enumerate().peekable();
         for (i, group) in state.plan.groups.iter().enumerate() {
+            // The headers up to this group's branch, empty branches' included.
+            let at = state.plan.branches.iter().position(|b| b.id == group.branch).unwrap_or(0);
+            while let Some((n, _)) = branches.next_if(|(n, _)| *n <= at) {
+                panel = panel.child(self.stack_branch_header(colors, root, state, n, cx));
+            }
             let (lines, files) = counts[i];
             let id = group.id;
             let open = state.open == Some(id);
@@ -983,10 +1105,10 @@ impl Workspace {
             let writing = state.writing.contains_key(&id);
             let breaking = state.breaking.contains_key(&id);
             let (or, cr, ur, dr, xr, br) = (r(root), r(root), r(root), r(root), r(root), r(root));
-            let count = state.plan.groups.len();
             panel = panel.child(
                 col()
                     .id(("divide-group", id))
+                    .ml(px(12.))
                     .gap_1()
                     .p_2()
                     .rounded(px(6.))
@@ -1035,11 +1157,11 @@ impl Workspace {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::ChevronUp)
-                                    .disabled(i == 0)
-                                    .tooltip("Commit earlier")
+                                    .disabled(!state.plan.can_shift(i, true))
+                                    .tooltip("Commit earlier; the first on its branch moves to the one before")
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if let Some(state) = s.divides.get_mut(&ur) {
-                                            state.plan.move_group(i, i.saturating_sub(1));
+                                            state.plan.shift_group(i, true);
                                         }
                                         s.divide_changed(&ur, cx);
                                     })),
@@ -1049,11 +1171,11 @@ impl Workspace {
                                     .xsmall()
                                     .ghost()
                                     .icon(IconName::ChevronDown)
-                                    .disabled(i + 1 >= count)
-                                    .tooltip("Commit later")
+                                    .disabled(!state.plan.can_shift(i, false))
+                                    .tooltip("Commit later; the last on its branch moves to the one after")
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if let Some(state) = s.divides.get_mut(&dr) {
-                                            state.plan.move_group(i, i + 1);
+                                            state.plan.shift_group(i, false);
                                         }
                                         s.divide_changed(&dr, cx);
                                     })),
@@ -1092,11 +1214,24 @@ impl Workspace {
                     ),
             );
         }
-        let nr = r(root);
+        for (n, _) in branches {
+            panel = panel.child(self.stack_branch_header(colors, root, state, n, cx));
+        }
+        let (nr, nbr) = (r(root), r(root));
         panel = panel.child(
             row()
-                .gap_2()
+                .gap_1()
+                .flex_wrap()
                 .child(Button::new("divide-add").xsmall().ghost().icon(IconName::Plus).label("New group").on_click(cx.listener(move |s, _, window, cx| s.divide_new_group(&nr, window, cx))))
+                .child(
+                    Button::new("stack-add-branch")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .label("New branch")
+                        .tooltip("A branch on top of the others; picked groups move to it")
+                        .on_click(cx.listener(move |s, _, window, cx| s.stack_new_branch(&nbr, window, cx))),
+                )
                 .child(div().flex_1())
                 .child(label(colors, format!("{loose} line{} in no commit", if loose == 1 { "" } else { "s" }))),
         );
@@ -1130,17 +1265,16 @@ impl Workspace {
                     }))),
             );
         }
+        panel = panel.children(self.stack_create_row(colors, root, state, !picked_any, busy, loose, cx));
         let ar = r(root);
         panel = panel.child(
             Button::new("divide-commit-all")
                 .small()
-                .when(picked_any, |b| b.ghost())
-                .when(!picked_any, |b| b.primary())
+                .ghost()
                 .w_full()
-                .loading(state.committing && !picked_any)
-                .label(if ids.len() > 1 { format!("Commit all {}", ids.len()) } else { "Commit all".to_string() })
+                .label(if ids.len() > 1 { format!("Commit all {} to this branch only", ids.len()) } else { "Commit to this branch only".to_string() })
                 .disabled(busy || ids.is_empty())
-                .tooltip(if self.agent_working_in(root) { "An agent is working in this folder" } else { "Commit every group, top to bottom" })
+                .tooltip(if self.agent_working_in(root) { "An agent is working in this folder" } else { "Commit every group, top to bottom, on the branch that's checked out: no new branches or pull requests" })
                 .on_click(cx.listener(move |s, _, _, cx| s.divide_commit(&ar, ids.clone(), true, cx))),
         );
         // The open group's message.
@@ -1169,6 +1303,7 @@ impl Workspace {
                     .child(Textarea::new(&self.divide_message).appearance(true)),
             );
         }
+        panel = panel.children(self.stack_editor(colors, root, state));
         panel.child(
             div()
                 .pt_2()
@@ -1353,7 +1488,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_groups, suggest_prompt};
+    use super::{Suggested, read_branches, read_groups, suggest_prompt};
 
     #[test]
     fn reads_the_agents_groups() {
@@ -1361,6 +1496,15 @@ mod tests {
         let groups = read_groups(reply).unwrap();
         assert_eq!(groups, vec![("feat: a".to_string(), vec![1, 3, 4, 5]), ("fix: b".to_string(), vec![2])]);
         assert!(read_groups("no json").is_none());
-        assert!(suggest_prompt("[1] +x\n", None, false).contains("[1] +x"));
+        assert!(suggest_prompt("[1] +x\n", None, None, false).contains("[1] +x"));
+    }
+
+    #[test]
+    fn reads_the_agents_branches() {
+        let reply = r#"{"branches":[{"name":"feat-a","title":"feat: a","body":"why","groups":[{"message":"feat: a","items":[1,"3-4"]}]},{"name":"empty","groups":[]}]}"#;
+        assert_eq!(read_branches(reply).unwrap(), [Suggested { name: "feat-a".into(), title: "feat: a".into(), body: "why".into(), groups: vec![("feat: a".into(), vec![1, 3, 4])] }]);
+        let flat = read_branches(r#"{"groups":[{"message":"fix: b","items":[2]}]}"#).unwrap();
+        assert_eq!((flat.len(), flat[0].groups.len()), (1, 1), "groups alone are one branch");
+        assert!(read_branches("}no{").is_none());
     }
 }

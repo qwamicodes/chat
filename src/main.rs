@@ -1,7 +1,7 @@
 // The non-UI half lives in crates/core; re-exported here so `crate::agent`
 // and friends keep resolving across the app.
 use chat_core::{
-    agent, canvas, copy, editors, git, git_watch, graph, icons, lsp, missions, model, notify, pasteboard, project_icon, rank, reap, remote,
+    agent, canvas, copy, editors, git, git_watch, github, graph, icons, lsp, missions, model, notify, pasteboard, project_icon, rank, reap, remote,
     settings, stats, store, task, thread_tool, worktree_tool,
 };
 use chat_widgets::{menu, theme};

@@ -169,6 +169,16 @@ pub struct Settings {
     /// The groups column's width in Divide & commit, once dragged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divide_groups_width: Option<f32>,
+    /// The branch each project's stacks go into, once picked; by its main
+    /// checkout. Unset means the repository's default branch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stack_bases: BTreeMap<PathBuf, String>,
+    /// A stack's pull requests open ready for review rather than as drafts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stack_ready: bool,
+    /// How stacks were last merged: `--squash` or `--rebase`; unset means with merge commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_merge: Option<String>,
     /// Whether missions (tiny games from the status bar) are offered; unset means they are.
     pub missions: Option<bool>,
     /// Whether a push that lands throws confetti, and where.

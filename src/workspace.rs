@@ -54,6 +54,7 @@ mod prs;
 mod notes;
 mod titles;
 mod divide;
+mod stack_view;
 mod child_tab;
 mod tasks;
 mod threads;
@@ -543,6 +544,11 @@ pub struct Workspace {
     /// The message of the Divide & commit group being edited, and which one.
     divide_message: Entity<TextareaState>,
     divide_editing: Option<(PathBuf, u64)>,
+    /// The name, PR title and description of the stack branch being edited, and which one.
+    stack_name: Entity<InputState>,
+    stack_title: Entity<InputState>,
+    stack_body: Entity<TextareaState>,
+    stack_editing: Option<(PathBuf, u64)>,
     /// Text to put back in the composer on the next frame.
     refill_composer: Option<composer::Draft>,
     /// Tabs of changes that aren't a turn's, by their two sides: every staged
@@ -795,6 +801,23 @@ impl Workspace {
             }
         })
         .detach();
+        let stack_name = cx.new(|cx| InputState::new(window, cx).placeholder("feat-short-description"));
+        let stack_title = cx.new(|cx| InputState::new(window, cx).placeholder("Title; empty takes it from the commits"));
+        let stack_body = cx.new(|cx| TextareaState::new(window, cx).auto_grow(4, 14).placeholder("Description; empty lists the commits"));
+        for input in [&stack_name, &stack_title] {
+            cx.subscribe(input, |s, _, e: &gpui_component::input::InputEvent, cx| {
+                if let gpui_component::input::InputEvent::Change = e {
+                    s.stack_branch_changed(cx);
+                }
+            })
+            .detach();
+        }
+        cx.subscribe(&stack_body, |s, _, e: &gpui_component::input::InputEvent, cx| {
+            if let gpui_component::input::InputEvent::Change = e {
+                s.stack_branch_changed(cx);
+            }
+        })
+        .detach();
         let settings = Settings::load();
         let commit_message = git_panel::commit_input(settings.commit_box_height.is_some(), window, cx);
         let commit_input_fixed = settings.commit_box_height.is_some();
@@ -956,6 +979,10 @@ impl Workspace {
             divides: HashMap::new(),
             divide_message,
             divide_editing: None,
+            stack_name,
+            stack_title,
+            stack_body,
+            stack_editing: None,
             branch_naming: None,
             branch_rename: None,
             steer_override: None,
@@ -3014,6 +3041,7 @@ impl Render for Workspace {
         }
         if let Some((root, group)) = self.divide_open_pending.take() {
             self.divide_open_group(&root, group, window, cx);
+            self.divide_break_down_large(&root, window, cx);
         }
         if let Some(draft) = self.refill_composer.take() {
             self.composer.update(cx, |s, cx| s.set_content(draft, cx));

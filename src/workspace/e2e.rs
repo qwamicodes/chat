@@ -162,6 +162,15 @@ impl Driver<'_> {
         self.settle();
     }
 
+    /// Click what draws itself under this debug selector.
+    fn press(&mut self, selector: &'static str) {
+        self.settle();
+        let at = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} isn't showing")).center();
+        self.cx.simulate_mouse_move(at, None, Modifiers::none());
+        self.cx.simulate_click(at, Modifiers::none());
+        self.settle();
+    }
+
     fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.settle();
@@ -3753,7 +3762,7 @@ fn divide_commits_one_line_and_keeps_the_rest(cx: &mut TestAppContext) {
     assert_eq!(keys.into_iter().collect::<Vec<_>>(), vec![unused], "the number key put the line in group 1");
 
     // Its message, typed in the box, then Commit.
-    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_message.update(cx, |i, cx| i.set_value("refactor: drop the unused value", window, cx))));
+    d.cx.update(|window, cx| ws.update(cx, |s, cx| s.divide_message.update(cx, |i, cx| i.insert("refactor: drop the unused value", window, cx))));
     d.settle();
     let root = project.clone();
     assert_eq!(d.read(move |s| s.divides[&root].plan.groups[0].message.clone()), "refactor: drop the unused value");
@@ -3838,6 +3847,144 @@ fn divide_commits_groups_picked_with_shift(cx: &mut TestAppContext) {
         })
     });
     let _ = std::fs::remove_dir_all(project.parent().unwrap());
+}
+
+/// A stand-in for `gh`: a repository at o/demo whose PRs are lines in a file.
+/// Creating the PR named in `fail` fails while that file is there.
+const FAKE_GH: &str = r##"#!/usr/bin/env python3
+import json, os, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+a = sys.argv[1:]
+store = os.path.join(here, "prs.json")
+prs = json.load(open(store)) if os.path.exists(store) else []
+open(os.path.join(here, "calls"), "a").write(" ".join(a[:3]) + "\n")
+opt = lambda n: a[a.index(n) + 1]
+def save(): json.dump(prs, open(store, "w"))
+if a[:2] == ["repo", "view"]:
+    print(json.dumps({"nameWithOwner": a[2], "viewerPermission": "ADMIN", "defaultBranchRef": {"name": "main"}}))
+elif a[:2] == ["pr", "list"]:
+    print(json.dumps([p for p in prs if p["state"] == "OPEN"]))
+elif a[:2] == ["pr", "create"]:
+    if os.path.exists(os.path.join(here, "fail")) and open(os.path.join(here, "fail")).read() == opt("--head"):
+        sys.exit("GitHub is down")
+    n = len(prs) + 1
+    oid = subprocess.check_output(["git", "rev-parse", opt("--head")], text=True).strip()
+    prs.append({"number": n, "title": opt("--title"), "body": opt("--body"), "url": f"https://github.com/o/demo/pull/{n}", "headRefName": opt("--head"),
+        "headRefOid": oid, "baseRefName": opt("--base"), "isDraft": "--draft" in a, "state": "OPEN", "author": {"login": "me"}})
+    save()
+    print(prs[-1]["url"])
+elif a[:2] == ["pr", "ready"]:
+    prs[int(a[2]) - 1]["isDraft"] = False
+    save()
+elif a[:2] == ["pr", "view"] and a[2].isdigit():
+    print(json.dumps(prs[int(a[2]) - 1]))
+elif a[:2] == ["stack", "merge"]:
+    subprocess.check_call(["git", "push", "-q", "origin", prs[int(a[2]) - 1]["headRefName"] + ":main"])
+    for p in prs: p["state"] = "MERGED"
+    save()
+elif a[0] == "api":
+    print("me")
+elif a[0] == "stack":
+    print("ok")
+else:
+    sys.exit("no")
+"##;
+
+/// Divide & commit: the groups become a stack of draft PRs, each into the one
+/// below; a failure partway is retried from where it stopped; and once
+/// they're ready the whole stack merges and its branches go.
+#[gpui::test]
+fn divided_changes_become_a_stack_of_pull_requests(cx: &mut TestAppContext) {
+    use crate::git::divide::LineKey;
+    let _one = E2E.lock().unwrap_or_else(|e| e.into_inner());
+    let (project, config) = fixture();
+    let base = project.parent().unwrap().to_path_buf();
+    let gh = base.join("gh");
+    std::fs::create_dir_all(&gh).unwrap();
+    std::fs::write(gh.join("gh.py"), FAKE_GH).unwrap();
+    std::fs::write(gh.join("fail"), "feat-print-again").unwrap();
+    sh(&project, &["chmod", "+x", gh.join("gh.py").to_str().unwrap()]);
+    // SAFETY: tests that read the environment hold `E2E` while they do.
+    unsafe { std::env::set_var("CHAT_GH", gh.join("gh.py")) };
+    sh(&base, &["git", "init", "-q", "--bare", "-b", "main", "remote.git"]);
+    for args in [
+        vec!["config", "user.name", "t"],
+        vec!["config", "user.email", "t@t"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["branch", "-M", "main"],
+        vec!["remote", "add", "origin", "https://github.com/o/demo.git"],
+        vec!["config", &format!("url.{}.insteadOf", base.join("remote.git").display()), "https://github.com/o/demo.git"],
+        vec!["push", "-q", "-u", "origin", "main"],
+    ] {
+        sh(&project, &[&["git"][..], &args].concat());
+    }
+    let git = |args: &[&str]| String::from_utf8(std::process::Command::new("git").args(args).current_dir(&project).output().unwrap().stdout).unwrap().trim().to_string();
+    let before = std::fs::read_to_string(project.join("src/main.rs")).unwrap();
+
+    let mut d = boot(cx, &config);
+    d.wait("the Changes page reads the repository", 10, |d| d.read(|s| s.git_snapshot().is_some()));
+    d.act(|s, cx| s.open_divide(cx));
+    let root = project.clone();
+    d.wait("the changes and the repository are read", 20, |d| {
+        let root = root.clone();
+        d.read(move |s| s.divides.get(&root).is_some_and(|v| matches!(v.changes, Some(Ok(_))) && matches!(v.target, Some(Ok(_))) && matches!(v.footing, Some(Ok(_)))))
+    });
+    let root = project.clone();
+    d.act(move |s, cx| {
+        let state = s.divides.get_mut(&root).unwrap();
+        let Some(Ok(changes)) = state.changes.clone() else { panic!("read") };
+        let unused = LineKey { path: "src/main.rs".into(), sign: '-', text: "\tlet unused = util::twice(1);".into(), nth: 0 };
+        let rest: Vec<LineKey> = changes.keys().filter(|k| **k != unused).cloned().collect();
+        state.plan = Default::default();
+        state.plan.add_branch("refactor-unused");
+        let a = state.plan.add_group("refactor: drop unused");
+        state.plan.assign([&unused], Some(a));
+        // Named from its commit when the stack is made.
+        state.plan.add_branch("");
+        let b = state.plan.add_group("feat: print again");
+        state.plan.assign(&rest, Some(b));
+        cx.notify();
+    });
+    // A reply that comes after the stack is made would be about lines it took.
+    let root = project.clone();
+    d.act(move |s, _| s.divides.get_mut(&root).unwrap().suggesting = Some(gpui::Task::ready(())));
+    d.press("stack-create");
+    let root = project.clone();
+    assert!(d.read(move |s| s.divides[&root].suggesting.is_none()), "making the stack drops the suggestion being written");
+    let root = project.clone();
+    d.wait("publishing stops at the second pull request", 30, |d| {
+        let root = root.clone();
+        d.read(move |s| s.divides[&root].publish_error.is_some())
+    });
+    assert_eq!(git(&["log", "--format=%s", "-3"]), "feat: print again\nrefactor: drop unused\ninit");
+    assert_eq!(std::fs::read_to_string(project.join("src/main.rs")).unwrap(), before, "the files are untouched");
+    std::fs::remove_file(gh.join("fail")).unwrap();
+    d.press("stack-retry");
+    let root = project.clone();
+    d.wait("the rest is published", 30, |d| {
+        let root = root.clone();
+        d.read(move |s| s.divides[&root].plan.stack.as_ref().is_some_and(|s| s.published) && s.prs.get(&root).is_some_and(|p| !p.loading && matches!(&p.list, Some(Ok(l)) if l.len() == 2)))
+    });
+    let prs: serde_json::Value = serde_json::from_slice(&std::fs::read(gh.join("prs.json")).unwrap()).unwrap();
+    let of = |i: usize| ["headRefName", "baseRefName", "title"].map(|k| prs[i][k].as_str().unwrap().to_string());
+    assert_eq!(prs.as_array().unwrap().len(), 2, "the retry opened only the missing one");
+    assert_eq!(of(0), ["refactor-unused", "main", "refactor: drop unused"]);
+    assert_eq!(of(1), ["feat-print-again", "refactor-unused", "feat: print again"]);
+    assert_eq!(prs[0]["isDraft"], true);
+
+    // The PRs page shows one stack; ready it, then merge it.
+    d.act(|s, cx| s.show_side(super::Side::Prs, cx));
+    let root = project.clone();
+    let list = d.read(move |s| s.prs[&root].list.clone().unwrap().unwrap());
+    assert_eq!(crate::github::stacks(&list).len(), 1);
+    crate::github::ready(&project, "o/demo", &[1, 2]).unwrap();
+    let merged = crate::github::merge(&project, "o/demo", &list, "--merge").unwrap();
+    let crate::github::Merged::Done(Ok(cleaned)) = merged else { panic!("{merged:?}") };
+    assert_eq!((cleaned.deleted.len(), cleaned.kept.len(), cleaned.on.as_deref()), (2, 0, Some("main")), "{cleaned:?}");
+    assert_eq!(git(&["branch", "--format=%(refname:short)"]), "main");
+    assert_eq!(std::fs::read_to_string(project.join("src/main.rs")).unwrap(), before);
+    unsafe { std::env::remove_var("CHAT_GH") };
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// Dragging over a paragraph in the thread selects it, and ⌘ C copies it.
