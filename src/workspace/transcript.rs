@@ -8,7 +8,7 @@ use crate::{
     icons::Glyph,
     model::{Ask, AskOutcome, Permission, Subagent, ToolCall},
 };
-use gpui_component::{Icon, IconName, Sizable, button::{Button, ButtonVariants}, scroll::ScrollableElement, input::Input, tooltip::Tooltip};
+use gpui_component::{Icon, IconName, Sizable, button::{Button, ButtonVariants}, scroll::ScrollableElement, tooltip::Tooltip};
 
 /// How much of a tool's output an opened tool call shows: the end, where results are.
 const TOOL_OUTPUT_LINES: usize = 200;
@@ -172,7 +172,7 @@ fn activity_runs(blocks: &[Block]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// A choice's mark: a round one for pick-one, a square one for pick-any.
-fn mark(colors: Palette, square: bool, on: bool) -> Div {
+pub(super) fn mark(colors: Palette, square: bool, on: bool) -> Div {
     div()
         .size(px(13.))
         .flex_shrink_0()
@@ -990,12 +990,6 @@ impl Workspace {
     /// typed answers, sent together. Once settled, the answers given.
     fn ask_block(&self, window: &Window, colors: Palette, thread: usize, ask: &Ask, cx: &mut Context<Self>) -> Div {
         let id = ask.id;
-        // Only the first waiting card takes keys; the cursor shows while it has them.
-        let keyed = self.waiting_ask().is_some_and(|(t, a)| t == thread && a.id == id);
-        let cursor = self
-            .ask_position()
-            .filter(|_| keyed && self.ask_focus.is_focused(window))
-            .map(|(_, _, q, c)| (q, c));
         let small = px(crate::theme::scaled_ui(12.5));
         let header = row()
             .items_start()
@@ -1030,10 +1024,15 @@ impl Workspace {
                 };
                 return card(colors).my_1().child(body.child(label(colors, said).pl(px(22.))));
             }
+            // The chat asks it in the composer's place. Another window, or a tab
+            // beside the chat, has no dock: it's answered here.
+            None if self.asked_in_dock(thread, id, window) => {
+                return card(colors).my_1().child(body.child(label(colors, "Waiting for your answer below").pl(px(22.))));
+            }
             None => {}
         }
         let several = ask.questions.len() > 1;
-        for (qi, q) in ask.questions.iter().enumerate() {
+        for q in &ask.questions {
             let field = q.field.clone();
             let picked = ask.picks.get(&q.field).cloned().unwrap_or_default();
             let mut section = col().pl(px(22.)).gap(px(4.));
@@ -1057,7 +1056,6 @@ impl Workspace {
                     let multi = matches!(q.kind, QuestionKind::Multi(_));
                     for (n, choice) in choices.iter().enumerate() {
                         let on = picked.contains(&choice.value);
-                        let here = cursor == Some((qi, n));
                         let (field, value) = (field.clone(), choice.value.clone());
                         section = section.child(
                             row()
@@ -1069,7 +1067,6 @@ impl Workspace {
                                 .rounded(px(5.))
                                 .border_1()
                                 .border_color(rgb(if on { colors.blue } else { colors.border }))
-                                .when(here, |s| s.bg(rgb(colors.hover)))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(colors.hover)))
                                 .child(row().h(px(19.)).child(mark(colors, multi, on)))
@@ -1083,9 +1080,7 @@ impl Workspace {
                                             s.child(div().text_size(small).text_color(rgb(colors.muted)).child(d))
                                         }),
                                 )
-                                .on_click(cx.listener(move |s, _, window, cx| {
-                                    s.ask_cursor = Some((thread, id, qi, n));
-                                    s.ask_focus.focus(window, cx);
+                                .on_click(cx.listener(move |s, _, _, cx| {
                                     s.pick(thread, id, field.clone(), value.clone(), cx)
                                 })),
                         );
@@ -1093,9 +1088,8 @@ impl Workspace {
                 }
                 QuestionKind::Yes => {
                     let mut buttons = row().gap_2();
-                    for (n, (value, name)) in [("true", "Yes"), ("false", "No")].into_iter().enumerate() {
+                    for (value, name) in [("true", "Yes"), ("false", "No")] {
                         let on = picked.iter().any(|p| p == value);
-                        let here = cursor == Some((qi, n));
                         let field = field.clone();
                         buttons = buttons.child(
                             row()
@@ -1107,14 +1101,11 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(if on { colors.blue } else { colors.border }))
                                 .text_size(small)
-                                .when(here, |s| s.bg(rgb(colors.hover)))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(colors.hover)))
                                 .child(mark(colors, false, on))
                                 .child(name)
-                                .on_click(cx.listener(move |s, _, window, cx| {
-                                    s.ask_cursor = Some((thread, id, qi, n));
-                                    s.ask_focus.focus(window, cx);
+                                .on_click(cx.listener(move |s, _, _, cx| {
                                     s.pick(thread, id, field.clone(), value.into(), cx)
                                 })),
                         );
@@ -1125,12 +1116,12 @@ impl Workspace {
                     if let Some(input) = self.ask_inputs.get(&(thread, id, q.field.clone())) {
                         section = section.child(
                             div()
-                                .px_2()
-                                .py(px(3.))
                                 .rounded(px(5.))
                                 .border_1()
                                 .border_color(rgb(colors.border))
-                                .child(Input::new(input).appearance(false).p_0()),
+                                // Enter answered; let go on, it would type a line break too.
+                                .on_action(|_: &gpui_component::input::Enter, _, _| {})
+                                .child(Textarea::new(input).appearance(false).p_0()),
                         );
                     }
                 }
@@ -1162,15 +1153,11 @@ impl Workspace {
                 .pl(px(22.))
                 .gap_2()
                 .child(button("Submit", true).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, false, cx))))
-                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, true, cx))))
-                .when(keyed, |s| {
-                    s.child(div().flex_1()).child(label(colors, chat_core::text!("↑↓ choose · Space pick · Tab next · {} send · Esc skip", keys("secondary-enter"))).text_color(rgb(colors.quiet)))
-                }),
+                .child(button("Skip", false).on_click(cx.listener(move |s, _, _, cx| s.reply(thread, id, true, cx)))),
         );
         card(colors)
             .my_1()
             .border_color(rgb(colors.blue))
-            .when(keyed, |s| s.key_context("Ask").track_focus(&self.ask_focus))
             .child(body)
     }
 

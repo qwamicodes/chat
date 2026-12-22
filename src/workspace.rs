@@ -1,6 +1,7 @@
 //! The window's state: which project and thread are showing, the open tabs and
 //! the panels around them. Views live in the submodules.
 mod ask;
+mod ask_dock;
 mod saved_tabs;
 mod browser;
 mod browser_agent;
@@ -118,11 +119,14 @@ actions!(
         GoForward,
         AskUp,
         AskDown,
-        AskNext,
-        AskPrevious,
+        AskFirst,
+        AskLast,
         AskPick,
-        AskSubmit,
-        AskSkip,
+        AskEnter,
+        AskType,
+        AskList,
+        AskBack,
+        AskNext,
         Find,
         FindInThread,
         FindNext,
@@ -648,15 +652,18 @@ pub struct Workspace {
     new_project: Option<Vec<PathBuf>>,
     new_project_input: Entity<InputState>,
     /// The text fields of questions still waiting, by thread, question set and field.
-    ask_inputs: HashMap<(usize, u64, String), Entity<InputState>>,
+    ask_inputs: HashMap<(usize, u64, String), Entity<TextareaState>>,
     /// Why a set of questions couldn't be sent yet, by thread and question set.
     ask_errors: HashMap<(usize, u64), String>,
-    /// The waiting question card takes keys through this.
+    /// The question dock takes keys through this.
     ask_focus: FocusHandle,
-    /// Where the keys are in that card: thread, question set, question, choice.
+    /// Where the keys are in it: thread, question set, page, and choice (one
+    /// past the last is the typed answer).
     ask_cursor: Option<(usize, u64, usize, usize)>,
     /// A question just arrived on the showing thread; the next frame moves the keys to it.
     focus_ask: bool,
+    /// The dock's own state: folded, moving, waiting out a pick.
+    ask_dock: ask_dock::AskDock,
     rename_position: Point<Pixels>,
     /// The file or folder being made from the Files page: the folder it goes
     /// in and whether it's a folder, with the field its name is typed in.
@@ -1040,6 +1047,7 @@ impl Workspace {
             ask_focus: cx.focus_handle(),
             ask_cursor: None,
             focus_ask: false,
+            ask_dock: Default::default(),
             rename_position: Point::default(),
             draft_owner: None,
             drafts: HashMap::new(),
@@ -3038,14 +3046,7 @@ impl Render for Workspace {
         self.prepare_ask_inputs(window, cx);
         // Thread links in what's drawn show each thread's name now.
         md::set_thread_names(self.projects.iter().flat_map(|p| &p.threads).filter_map(|t| Some((t.stored?, t.title.clone()))).collect());
-        if std::mem::take(&mut self.focus_ask) {
-            // Not while a message is being typed: the card can wait for a click or Tab.
-            let typing = self.composer.read(cx).is_focused(window) && !self.composer.read(cx).value().trim().is_empty();
-            if !typing && let Some((thread, ask)) = self.waiting_ask().map(|(t, a)| (t, a.id)) {
-                self.ask_cursor = Some((thread, ask, 0, 0));
-                self.ask_cursor_start(window, cx);
-            }
-        }
+        self.prepare_ask_dock(window, cx);
         if std::mem::take(&mut self.clear_composer) {
             self.composer.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -3200,11 +3201,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &GoForward, _, cx| s.go_forward(cx)))
             .on_action(cx.listener(|s, _: &AskUp, window, cx| s.ask_step(false, window, cx)))
             .on_action(cx.listener(|s, _: &AskDown, window, cx| s.ask_step(true, window, cx)))
-            .on_action(cx.listener(|s, _: &AskNext, window, cx| s.ask_jump(true, window, cx)))
-            .on_action(cx.listener(|s, _: &AskPrevious, window, cx| s.ask_jump(false, window, cx)))
+            .on_action(cx.listener(|s, _: &AskFirst, window, cx| s.ask_edge(false, window, cx)))
+            .on_action(cx.listener(|s, _: &AskLast, window, cx| s.ask_edge(true, window, cx)))
             .on_action(cx.listener(|s, _: &AskPick, window, cx| s.ask_pick(window, cx)))
-            .on_action(cx.listener(|s, _: &AskSubmit, window, cx| s.ask_finish(false, window, cx)))
-            .on_action(cx.listener(|s, _: &AskSkip, window, cx| s.ask_finish(true, window, cx)))
+            .on_action(cx.listener(|s, _: &AskEnter, window, cx| s.ask_enter(window, cx)))
+            .on_action(cx.listener(|s, _: &AskType, window, cx| s.ask_type(window, cx)))
+            .on_action(cx.listener(|s, _: &AskList, window, cx| s.ask_list(window, cx)))
+            .on_action(cx.listener(|s, _: &AskBack, window, cx| s.ask_back(window, cx)))
+            .on_action(cx.listener(|s, _: &AskNext, window, cx| {
+                if s.ask_ready(cx) {
+                    s.ask_advance(window, cx)
+                }
+            }))
             .on_action(cx.listener(|s, _: &Find, window, cx| s.find(window, cx)))
             .on_action(cx.listener(|s, _: &FindInThread, window, cx| s.open_thread_find(window, cx)))
             .on_action(cx.listener(|s, _: &FindNext, _, cx| s.thread_find_step(true, cx)))
@@ -3311,6 +3319,8 @@ impl Render for Workspace {
                 } else if !s.selection.borrow().is_empty() {
                     s.selection.borrow_mut().clear();
                     cx.notify();
+                } else if s.waiting_ask().is_some() {
+                    // Stopping would throw the question away unanswered: Skip and Stop are buttons.
                 } else if s.popup.is_none() && s.current_thread().is_some_and(|t| t.state.busy()) {
                     s.stop(cx);
                 }
