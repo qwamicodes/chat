@@ -44,13 +44,15 @@ pub(super) enum ToastAction {
     /// Have an agent settle the conflict syncing the stack at this checkout
     /// ran into, by what it's told.
     ResolveStack { root: PathBuf, prompt: String },
+    /// Have an agent merge Chat's latest into this fork of it.
+    ResolveUpdate { prompt: String },
 }
 
 impl ToastAction {
     fn label(&self) -> &'static str {
         match self {
             ToastAction::GitOutput(_) => "View output",
-            ToastAction::ResolveStack { .. } => "Resolve with agent",
+            ToastAction::ResolveStack { .. } | ToastAction::ResolveUpdate { .. } => "Resolve with agent",
         }
     }
 }
@@ -133,6 +135,7 @@ impl Workspace {
         match action {
             ToastAction::GitOutput(folder) => self.open(TabKind::GitOutput(folder), cx),
             ToastAction::ResolveStack { root, prompt } => self.resolve_stack(&root, prompt, cx),
+            ToastAction::ResolveUpdate { prompt } => self.resolve_update(prompt, cx),
         }
         cx.notify();
     }

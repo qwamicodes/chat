@@ -106,15 +106,41 @@ fn quiet_git(repo: &Path) -> Command {
     cmd
 }
 
+/// Why the new build couldn't be made.
+#[derive(Debug)]
+enum Stopped {
+    /// Chat's `main`, by its remote's name, conflicts with this branch in these files.
+    Conflict { with: String, files: Vec<String> },
+    Failed(String),
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Self {
+        Stopped::Failed(why)
+    }
+}
+
+/// What an agent is asked when Chat's `main` can't be merged by Git alone.
+fn merge_prompt(with: &str, files: &[String]) -> String {
+    format!(
+        "Updating Chat stopped: merging `{with}` into this branch conflicts, and the merge was undone.\n\n\
+Conflicting files:\n{}\n\n\
+Please run `git merge {with}` here and settle each conflict so both sides' work is kept. Check the code builds and its tests pass, \
+then commit the merge with Git's own message. Don't push, and don't drop either side's changes to make it fit: if two can't both \
+stay, ask me. Tell me how you settled each file, and I'll build again from the rail.",
+        files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
+    )
+}
+
 /// In a fork, fetch Chat's repository and merge its `main` into the branch
 /// checked out, with Git's own merge message. A merge that conflicts is
 /// undone, leaving the branch as it was, for a merge by hand.
-fn merge_chat(repo: &OwnRepo) -> Result<(), String> {
+fn merge_chat(repo: &OwnRepo) -> Result<(), Stopped> {
     let Some(remote) = &repo.chat_remote else { return Ok(()) };
     let path = repo.path.as_path();
     let fetched = quiet_git(path).args(["fetch", "--quiet", remote]).output().map_err(|e| e.to_string())?;
     if !fetched.status.success() {
-        return Err(format!("Couldn't fetch {remote}: {}", tail(&String::from_utf8_lossy(&fetched.stderr), 4)));
+        return Err(format!("Couldn't fetch {remote}: {}", tail(&String::from_utf8_lossy(&fetched.stderr), 4)).into());
     }
     let wanted = format!("{remote}/main");
     if count(path, &format!("HEAD..{wanted}")).unwrap_or(0) == 0 {
@@ -125,11 +151,16 @@ fn merge_chat(repo: &OwnRepo) -> Result<(), String> {
         return Ok(());
     }
     let text = format!("{}{}", String::from_utf8_lossy(&merged.stdout), String::from_utf8_lossy(&merged.stderr));
-    if git::conflicted(path) > 0 {
+    let files = quiet_git(path).args(["diff", "--name-only", "--diff-filter=U"]).output().map_err(|e| e.to_string())?;
+    let files: Vec<String> = String::from_utf8_lossy(&files.stdout).lines().map(str::to_string).collect();
+    if !files.is_empty() {
         let _ = quiet_git(path).args(["merge", "--abort"]).output();
-        return Err(format!("{wanted} conflicts with your changes, so nothing was merged or built. Merge it by hand, then build again."));
+        return Err(Stopped::Conflict { with: wanted, files });
     }
-    Err(format!("Couldn't merge {wanted}: {}", tail(&text, 4)))
+    if text.contains("would be overwritten by merge") {
+        return Err(format!("{wanted} changes files you have uncommitted work in. Commit or stash it, then try again.").into());
+    }
+    Err(format!("Couldn't merge {wanted}: {}", tail(&text, 4)).into())
 }
 
 /// The script's output, cut to its last lines: errors come at the end.
@@ -221,18 +252,28 @@ impl Workspace {
                         Ok(out) if out.status.success() => Ok(()),
                         Ok(out) => {
                             let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-                            Err(tail(&text, 6))
+                            Err(tail(&text, 6).into())
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(Stopped::Failed(e.to_string())),
                     }
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.installing = false;
                 cx.notify();
-                if let Err(e) = built {
-                    s.show_toast("Couldn't install Chat", Some(e.into()), None, cx);
-                    return;
+                match built {
+                    Ok(()) => {}
+                    Err(Stopped::Conflict { with, files }) => {
+                        let n = files.len();
+                        let detail = format!("It conflicts with your branch in {n} file{}. Nothing was changed or built.", if n == 1 { "" } else { "s" });
+                        let action = super::toast::ToastAction::ResolveUpdate { prompt: merge_prompt(&with, &files) };
+                        s.show_toast(format!("Couldn't merge {with}"), Some(detail.into()), Some(action), cx);
+                        return;
+                    }
+                    Err(Stopped::Failed(why)) => {
+                        s.show_toast("Couldn't install Chat", Some(why.into()), None, cx);
+                        return;
+                    }
                 }
                 // Restarting would cut short the turns still running: wait for the last one.
                 if s.any_thread_busy() {
@@ -244,6 +285,18 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    /// Have an agent merge Chat's `main` in Chat's own repository, in a thread of its own.
+    pub(super) fn resolve_update(&mut self, prompt: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.own_repo.clone() else { return };
+        let Some(project) = self.projects.iter().position(|p| p.path.as_ref() == Some(&repo.path)) else { return };
+        if project != self.project {
+            self.select_project(project, cx);
+        }
+        self.start_thread(cx);
+        let Some(id) = self.current_thread().map(|t| t.id) else { return };
+        self.send_prompt(id, "fix: merge chat's latest".into(), prompt.clone(), prompt, cx);
     }
 
     fn any_thread_busy(&self) -> bool {
@@ -399,9 +452,24 @@ mod tests {
         std::fs::write(chat.join("a.txt"), "theirs\n").unwrap();
         git(&chat, &["commit", "-q", "-am", "theirs"]);
         let err = merge_chat(&repo).unwrap_err();
-        assert!(err.contains("conflicts"), "{err}");
+        let super::Stopped::Conflict { with, files } = err else { panic!("{err:?}") };
+        assert_eq!((with.as_str(), files.as_slice()), ("upstream/main", &["a.txt".to_string()][..]));
+        assert!(super::merge_prompt(&with, &files).contains("- a.txt"));
         assert_eq!(std::fs::read_to_string(mine.join("a.txt")).unwrap(), "mine\n", "left as it was");
         assert_eq!(git::conflicted(&mine), 0);
+        let _ = std::fs::remove_dir_all(chat.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn uncommitted_work_in_the_way_is_said_plainly() {
+        let (chat, mine) = fork("dirty");
+        let repo = own_repo(&mine).unwrap();
+        std::fs::write(chat.join("a.txt"), "theirs\n").unwrap();
+        git(&chat, &["commit", "-q", "-am", "theirs"]);
+        std::fs::write(mine.join("a.txt"), "unsaved\n").unwrap();
+        let super::Stopped::Failed(why) = merge_chat(&repo).unwrap_err() else { panic!("not a conflict") };
+        assert!(why.contains("uncommitted"), "{why}");
+        assert_eq!(std::fs::read_to_string(mine.join("a.txt")).unwrap(), "unsaved\n");
         let _ = std::fs::remove_dir_all(chat.parent().unwrap().parent().unwrap());
     }
 
