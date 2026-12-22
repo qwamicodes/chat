@@ -505,6 +505,23 @@ pub struct Group {
     pub id: u64,
     pub message: String,
     pub keys: std::collections::BTreeSet<LineKey>,
+    /// The branch it's committed on in a stack, by id (see `Plan::branches`).
+    #[serde(default)]
+    pub branch: u64,
+}
+
+/// A branch of the stack being planned: its groups are its commits, and it
+/// becomes one pull request, into the branch before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    /// Stable across reordering and renaming; never 0.
+    pub id: u64,
+    pub name: String,
+    /// The pull request's title and description; empty means they come from the commits.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
 }
 
 /// What "Undo these N commits" takes back.
@@ -523,7 +540,14 @@ pub struct UndoPoint {
 /// commit order. Saved per folder until the changes are committed or gone.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    /// In commit order, so the groups of one branch are always together.
     pub groups: Vec<Group>,
+    /// The branches the groups go on, bottom of the stack first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<Branch>,
+    /// The stack last made from this plan, until it's published and dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<super::stack::Stack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<UndoPoint>,
     #[serde(default)]
@@ -539,12 +563,15 @@ fn plan_file(root: &Path) -> Option<PathBuf> {
 
 impl Plan {
     pub fn load(root: &Path) -> Plan {
-        plan_file(root).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        plan_file(root).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).map(|mut plan: Plan| {
+            plan.settle();
+            plan
+        }).unwrap_or_default()
     }
 
     pub fn save(&self, root: &Path) {
         let Some(file) = plan_file(root) else { return };
-        if self.groups.is_empty() && self.undo.is_none() {
+        if self.groups.is_empty() && self.undo.is_none() && self.stack.is_none() {
             let _ = std::fs::remove_file(file);
             return;
         }
@@ -556,12 +583,151 @@ impl Plan {
         }
     }
 
-    /// Add an empty group at the end; returns its place.
+    /// Add an empty group at the end, on the last branch; returns its place.
     pub fn add_group(&mut self, message: impl Into<String>) -> usize {
         self.next_id = self.next_id.max(self.groups.iter().map(|g| g.id + 1).max().unwrap_or(0));
-        self.groups.push(Group { id: self.next_id, message: message.into(), keys: Default::default() });
+        let branch = self.branches.last().map(|b| b.id).unwrap_or_else(|| self.add_branch(""));
+        self.groups.push(Group { id: self.next_id, message: message.into(), keys: Default::default(), branch });
         self.next_id += 1;
         self.groups.len() - 1
+    }
+
+    /// Add an empty branch at the top of the stack; returns its id.
+    pub fn add_branch(&mut self, name: impl Into<String>) -> u64 {
+        let id = self.branches.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        self.branches.push(Branch { id, name: name.into(), ..Default::default() });
+        id
+    }
+
+    /// Every group on a branch there is, and the groups in their branches'
+    /// order. A group whose branch is gone joins the one before it.
+    pub fn settle(&mut self) {
+        if self.groups.is_empty() {
+            return;
+        }
+        if self.branches.is_empty() {
+            self.add_branch("");
+        }
+        let place: HashMap<u64, usize> = self.branches.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let mut last = self.branches[0].id;
+        for group in &mut self.groups {
+            if !place.contains_key(&group.branch) {
+                group.branch = last;
+            }
+            last = group.branch;
+        }
+        self.groups.sort_by_key(|g| place[&g.branch]);
+    }
+
+    /// The groups on branch `id`, in commit order.
+    pub fn on_branch(&self, id: u64) -> impl Iterator<Item = &Group> {
+        self.groups.iter().filter(move |g| g.branch == id)
+    }
+
+    /// Drop the branches no group is on, as after committing them.
+    pub fn prune_branches(&mut self) {
+        let used: HashSet<u64> = self.groups.iter().map(|g| g.branch).collect();
+        self.branches.retain(|b| used.contains(&b.id));
+    }
+
+    /// Whether the group at place `i` can be committed earlier (or later).
+    pub fn can_shift(&self, i: usize, earlier: bool) -> bool {
+        let Some(group) = self.groups.get(i) else { return false };
+        let at = self.branches.iter().position(|b| b.id == group.branch).unwrap_or(0);
+        if earlier { i > 0 || at > 0 } else { i + 1 < self.groups.len() || at + 1 < self.branches.len() }
+    }
+
+    /// Commit the group at place `i` one step earlier or later. At the edge
+    /// of its branch it joins the branch before or after instead.
+    pub fn shift_group(&mut self, i: usize, earlier: bool) {
+        if !self.can_shift(i, earlier) {
+            return;
+        }
+        let branch = self.groups[i].branch;
+        let beside = if earlier { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < self.groups.len()) };
+        if let Some(j) = beside.filter(|j| self.groups[*j].branch == branch) {
+            self.groups.swap(i, j);
+            return;
+        }
+        let at = self.branches.iter().position(|b| b.id == branch).unwrap_or(0);
+        let to = if earlier { at.checked_sub(1) } else { Some(at + 1) };
+        if let Some(to) = to.and_then(|t| self.branches.get(t)) {
+            self.groups[i].branch = to.id;
+        }
+    }
+
+    /// Put group `id` on branch `branch`, after what's already there.
+    pub fn put_on_branch(&mut self, id: u64, branch: u64) {
+        let Some(at) = self.groups.iter().position(|g| g.id == id) else { return };
+        if !self.branches.iter().any(|b| b.id == branch) || self.groups[at].branch == branch {
+            return;
+        }
+        let mut group = self.groups.remove(at);
+        group.branch = branch;
+        self.groups.push(group);
+        self.settle();
+    }
+
+    /// Move branch `id` one place down or up the stack, its groups with it.
+    pub fn shift_branch(&mut self, id: u64, earlier: bool) {
+        let Some(at) = self.branches.iter().position(|b| b.id == id) else { return };
+        let to = if earlier { at.checked_sub(1) } else { Some(at + 1).filter(|t| *t < self.branches.len()) };
+        if let Some(to) = to {
+            self.branches.swap(at, to);
+            self.settle();
+        }
+    }
+
+    /// Take branch `id` out; its groups join the branch below, or above for
+    /// the lowest. The only branch stays.
+    pub fn remove_branch(&mut self, id: u64) {
+        let Some(at) = self.branches.iter().position(|b| b.id == id).filter(|_| self.branches.len() > 1) else { return };
+        let to = self.branches[if at > 0 { at - 1 } else { 1 }].id;
+        for group in self.groups.iter_mut().filter(|g| g.branch == id) {
+            group.branch = to;
+        }
+        self.branches.remove(at);
+        self.settle();
+    }
+
+    /// How many files branch `id` changes, leaving out those `skip` names
+    /// (lockfiles and the like, which nobody reviews).
+    pub fn branch_files(&self, id: u64, skip: impl Fn(&str) -> bool) -> usize {
+        self.on_branch(id).flat_map(|g| &g.keys).map(|k| k.path.as_str()).filter(|p| !skip(p)).collect::<HashSet<_>>().len()
+    }
+
+    /// Split every branch that changes more than `max` files into several
+    /// along its commits. A commit over it by itself stays on a branch alone.
+    pub fn split_large(&mut self, max: usize, skip: impl Fn(&str) -> bool) {
+        let mut branches = Vec::new();
+        let mut next = self.branches.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        for branch in std::mem::take(&mut self.branches) {
+            let (id, mut now, mut parts) = (branch.id, branch.id, 1);
+            let base = branch.name.clone();
+            branches.push(branch);
+            let mut files: HashSet<String> = HashSet::new();
+            for group in self.groups.iter_mut().filter(|g| g.branch == id) {
+                let more: HashSet<String> = group.keys.iter().map(|k| k.path.clone()).filter(|p| !skip(p)).collect();
+                if !files.is_empty() && files.union(&more).count() > max {
+                    parts += 1;
+                    now = next;
+                    next += 1;
+                    let name = if base.is_empty() { String::new() } else { format!("{base}-{parts}") };
+                    branches.push(Branch { id: now, name, ..Default::default() });
+                    files.clear();
+                }
+                files.extend(more);
+                group.branch = now;
+            }
+            // What the description said was about all of it.
+            if parts > 1 {
+                let first = branches.len() - parts;
+                branches[first].title.clear();
+                branches[first].body.clear();
+            }
+        }
+        self.branches = branches;
+        self.settle();
     }
 
     /// The group each key is in, by place.
@@ -615,7 +781,7 @@ impl Plan {
         let mut made: Vec<Group> = Vec::new();
         for (message, keys) in parts {
             let keys: std::collections::BTreeSet<LineKey> = keys.into_iter().filter(|k| left.remove(k)).collect();
-            made.push(Group { id: 0, message, keys });
+            made.push(Group { id: 0, message, keys, branch: self.groups[at].branch });
         }
         if let Some(first) = made.first_mut() {
             first.keys.extend(std::mem::take(&mut left));
@@ -632,14 +798,6 @@ impl Plan {
         let ids = made.iter().map(|g| g.id).collect();
         self.groups.splice(at..=at, made);
         ids
-    }
-
-    /// Move group `from` to place `to`.
-    pub fn move_group(&mut self, from: usize, to: usize) {
-        if from < self.groups.len() && to < self.groups.len() {
-            let group = self.groups.remove(from);
-            self.groups.insert(to, group);
-        }
     }
 }
 
@@ -755,9 +913,57 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nTEN\n").unwrap();
         assert_eq!(plan.reconcile(&changes(&dir).unwrap()), 2);
         assert!(plan.groups[0].keys.is_empty() && plan.groups[1].keys.len() == 2);
-        plan.move_group(1, 0);
+        plan.shift_group(1, true);
         assert_eq!(plan.groups[0].message, "feat: ten");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn groups_move_between_branches() {
+        let mut plan = Plan::default();
+        plan.add_branch("feat-a");
+        plan.add_group("a1");
+        plan.add_group("a2");
+        let b = plan.add_branch("fix-b");
+        plan.add_group("b1");
+        let shape = |p: &Plan| p.branches.iter().map(|b| (b.name.clone(), p.on_branch(b.id).map(|g| g.message.clone()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>();
+        let is = |p: &Plan, want: &[(&str, &str)]| assert_eq!(shape(p), want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>());
+        is(&plan, &[("feat-a", "a1 a2"), ("fix-b", "b1")]);
+        // At the edge of its branch, a group joins the next one, first in it.
+        plan.shift_group(1, false);
+        is(&plan, &[("feat-a", "a1"), ("fix-b", "a2 b1")]);
+        plan.shift_group(1, false);
+        is(&plan, &[("feat-a", "a1"), ("fix-b", "b1 a2")]);
+        plan.shift_branch(b, true);
+        is(&plan, &[("fix-b", "b1 a2"), ("feat-a", "a1")]);
+        assert_eq!(plan.groups.iter().map(|g| g.message.as_str()).collect::<Vec<_>>(), ["b1", "a2", "a1"], "commit order follows");
+        assert!(!plan.can_shift(0, true) && !plan.can_shift(2, false));
+        plan.remove_branch(b);
+        is(&plan, &[("feat-a", "b1 a2 a1")]);
+        plan.remove_branch(plan.branches[0].id);
+        assert_eq!(plan.branches.len(), 1, "the only branch stays");
+    }
+
+    #[test]
+    fn a_branch_with_too_many_files_splits_along_its_commits() {
+        let mut plan = Plan::default();
+        plan.add_branch("feat-big");
+        plan.branches[0].title = "feat: everything".into();
+        for (g, n) in [(0, 9), (1, 6), (2, 3), (3, 20)] {
+            let at = plan.add_group(format!("g{g}"));
+            let mut keys: Vec<LineKey> = (0..n).map(|f| key(&format!("{g}/{f}.rs"), '+', "x")).collect();
+            keys.push(key("Cargo.lock", '*', ""));
+            plan.assign(&keys, Some(at));
+        }
+        plan.split_large(15, |p| p == "Cargo.lock");
+        let names: Vec<&str> = plan.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["feat-big", "feat-big-2", "feat-big-3"]);
+        let files: Vec<usize> = plan.branches.iter().map(|b| plan.branch_files(b.id, |p| p == "Cargo.lock")).collect();
+        assert_eq!(files, [15, 3, 20], "one commit over the limit stays whole");
+        assert!(plan.branches[0].title.is_empty());
+        let before = plan.clone();
+        plan.split_large(15, |p| p == "Cargo.lock");
+        assert_eq!(plan, before, "again changes nothing");
     }
 
     #[test]

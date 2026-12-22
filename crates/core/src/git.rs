@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod divide;
+pub mod stack;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
