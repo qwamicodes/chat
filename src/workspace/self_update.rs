@@ -34,9 +34,10 @@ pub(super) struct OwnRepo {
     pub(super) chat_remote: Option<String>,
 }
 
-/// Whether `folder` is a checkout of Chat itself, or of a fork of it.
+/// Whether `folder` is a checkout of Chat itself, or of a fork of it. Only
+/// on the Mac, which the install script builds for.
 fn own_repo(folder: &Path) -> Option<OwnRepo> {
-    if !folder.join("scripts/install-app.sh").is_file() {
+    if !cfg!(target_os = "macos") || !folder.join("scripts/install-app.sh").is_file() {
         return None;
     }
     if remote_url(folder, "origin").is_some_and(|u| is_chat_url(&u)) {

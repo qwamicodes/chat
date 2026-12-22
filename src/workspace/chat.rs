@@ -165,7 +165,7 @@ impl Workspace {
     pub(super) fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = palette(cx);
         let Some(thread) = self.current_thread() else {
-            return empty(colors, Glyph::Message, "No thread selected", "Pick a thread on the left, or start a new one with ⌘ N.").into_any_element();
+            return empty(colors, Glyph::Message, "No thread selected", chat_core::text!("Pick a thread on the left, or start a new one with {}.", keys("secondary-n"))).into_any_element();
         };
         // Where the selection was last painted, for its "Add to chat" button,
         // before text records where it lands this time.
@@ -388,8 +388,10 @@ impl Workspace {
     /// agent is working, what went wrong, and what the turn changed.
     fn transcript_footer(&self, colors: Palette, thread: &Thread, cx: &mut Context<Self>) -> Vec<Div> {
         let mut items = Vec::new();
+        let on_link = self.link_opener(cx);
         for (n, queued) in thread.queued.iter().enumerate() {
-            items.push(self.queued_block(colors, n, thread.id, queued.id, &queued.shown, thread.state.busy() && !(thread.ready && thread.supports_steering), cx));
+            let stops = thread.state.busy() && !(thread.ready && thread.supports_steering);
+            items.push(self.queued_block(colors, thread.id, n, queued, stops, &on_link, cx));
         }
         if thread.state == ThreadState::Running {
             items.push(

@@ -279,7 +279,7 @@ fn status_color(colors: Palette, status: u8) -> u32 {
 
 /// Whether two paths name the same folder, however they are spelled.
 pub(super) fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+    a == b || dunce::canonicalize(a).ok().zip(dunce::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
 }
 
 /// What a checkbox does: unstage what is under Staged, stage what is under Unstaged.
@@ -642,6 +642,29 @@ impl Workspace {
                 s.fetch_quietly(cx);
                 // A commit or pull in Chat's own repository is a build to install.
                 s.check_for_update(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// `git init` a folder that isn't in a repository yet.
+    fn git_init(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.git_busy {
+            return;
+        }
+        self.git_busy = true;
+        self.git_revision += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let target = folder.clone();
+            let result = cx.background_executor().spawn(async move { git::init(&target) }).await;
+            let _ = this.update(cx, |s, cx| {
+                s.git_busy = false;
+                s.git_revision += 1;
+                if let Err(error) = result {
+                    s.git_failed(folder, "Init", error, cx);
+                }
+                s.refresh_git(cx);
                 cx.notify();
             });
         })
@@ -1494,7 +1517,7 @@ impl Workspace {
         let staged = section == Section::Staged;
         let armed = self.discard_armed == Some(staged);
         let tip = match (armed, staged) {
-            (true, _) => "Click again to discard. Files Git never kept go to the Trash",
+            (true, _) => chat_core::text!("Click again to discard. Files Git never kept go to the {TRASH}"),
             (false, false) => "Discard all unstaged changes",
             (false, true) => "Discard all changes to these files, staged and unstaged",
         };
@@ -1528,16 +1551,16 @@ impl Workspace {
             return;
         }
         let message = match trashed.as_slice() {
-            [one] => format!("Move “{}” to the Trash?", one.path.file_name().map_or_else(|| one.path.to_string_lossy(), |n| n.to_string_lossy())),
-            many => format!("Move {} files to the Trash?", many.len()),
+            [one] => format!("Move “{}” to the {}?", one.path.file_name().map_or_else(|| one.path.to_string_lossy(), |n| n.to_string_lossy()), chat_core::platform::TRASH),
+            many => format!("Move {} files to the {}?", many.len(), chat_core::platform::TRASH),
         };
         let others = entries.len() - trashed.len();
         let detail = match (trashed.len(), others) {
-            (1, 0) => "Git has no copy of this file. You can get it back from the Trash.".to_string(),
-            (_, 0) => "Git has no copy of these files. You can get them back from the Trash.".to_string(),
-            (_, n) => format!("Git has no copy of them. You can get them back from the Trash. Changes to {n} other file{} are discarded too.", if n == 1 { "" } else { "s" }),
+            (1, 0) => format!("Git has no copy of this file. You can get it back from the {}.", chat_core::platform::TRASH),
+            (_, 0) => format!("Git has no copy of these files. You can get them back from the {}.", chat_core::platform::TRASH),
+            (_, n) => format!("Git has no copy of them. You can get them back from the {}. Changes to {n} other file{} are discarded too.", chat_core::platform::TRASH, if n == 1 { "" } else { "s" }),
         };
-        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &["Move to Trash", "Cancel"], cx);
+        let answer = window.prompt(PromptLevel::Warning, &message, Some(&detail), &[chat_core::text!("Move to {TRASH}"), "Cancel"], cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 let _ = this.update(cx, |s, cx| s.git_operation(Operation::Discard { entries, staged }, cx));
@@ -2132,7 +2155,15 @@ impl Workspace {
             Some(Err(error)) => {
                 return page
                     .child(row().h(px(34.)).pl_3().pr_1().children(self.folder_picker(colors, cx)))
-                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()));
+                    .child(empty(colors, Glyph::Branch, "Git unavailable", error.clone()).when(error.contains("not a git repository"), |s| {
+                        let busy = self.git_busy;
+                        s.child(
+                            div().pt_2().child(
+                                bar_button(colors, "git-init", None, if busy { "Initializing…" } else { "Initialize Repository" }, !busy)
+                                    .when(!busy, |s| s.on_click(cx.listener(move |s, _, _, cx| s.git_init(tree.clone(), cx)))),
+                            ),
+                        )
+                    }));
             }
             Some(Ok(s)) => s,
         };
@@ -2452,9 +2483,10 @@ impl Workspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(6.))
+                    // The textarea pads its own text 10px across and 8px down,
+                    // so this only makes up the rest: 14px in, 12px from the top.
+                    .px(px(4.))
+                    .pt(px(4.))
                     .debug_selector(|| "commit-field".into())
                     // Commit messages are set in the code font, as in a terminal.
                     .mono_font()

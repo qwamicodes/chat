@@ -58,7 +58,7 @@ impl SaveMode {
         match self {
             Self::FocusChange => "On focus change",
             Self::AfterDelay => "After a delay",
-            Self::Manual => "Only with ⌘ S",
+            Self::Manual => crate::text!("Only with {}", keys("secondary-s")),
         }
     }
 }
@@ -160,6 +160,8 @@ pub struct Settings {
     pub tab_width: Option<usize>,
     /// Whether code views draw indent guides; unset means they do.
     pub indent_guides: Option<bool>,
+    /// Whether editors wrap long lines to their width.
+    pub word_wrap: bool,
     /// When edited files are saved.
     pub save_mode: SaveMode,
     /// How long typing pauses before an edit is saved, with `AfterDelay`.
@@ -320,7 +322,11 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CHAT_CONFIG_DIR") {
         return Some(dir.into());
     }
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(windows) {
+        // %APPDATA%, the roaming profile: where Windows apps keep settings.
+        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Chat"));
+    }
+    let home = crate::paths::home()?;
     Some(if cfg!(target_os = "macos") {
         home.join("Library/Application Support/Chat")
     } else {

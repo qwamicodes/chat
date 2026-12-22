@@ -418,6 +418,10 @@ fn with_paths(mut cmd: Command, paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     let _ = writer.join();
     checked(output)
 }
+/// Makes `folder` a repository of its own.
+pub fn init(folder: &Path) -> Result<(), String> {
+    run(folder, &["init", "-q"]).map(|_| ())
+}
 fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     checked(command(root).args(args).output())
 }
@@ -604,7 +608,7 @@ fn submodules(root: &Path) -> Vec<PathBuf> {
 fn submodule_commits(root: &Path, relative: &Path, mut submodule: Submodule) -> Submodule {
     let dir = root.join(relative);
     let recorded = |tree: &str| {
-        let spec = format!("{tree}:{}", relative.to_string_lossy());
+        let spec = format!("{tree}:{}", relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"));
         run(root, &["rev-parse", "-q", "--verify", &spec]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned())
     };
     let Some(head) = run(&dir, &["rev-parse", "-q", "--verify", "HEAD"]).ok().map(|o| String::from_utf8_lossy(&o).trim().to_owned()) else {
@@ -721,6 +725,10 @@ fn image_format(path: &Path) -> Option<gpui::ImageFormat> {
 /// A blob from the object store, as `git show` prints it: `HEAD:path` or `:path`.
 fn blob(root: &Path, spec: &Path, staged_side: &str) -> Option<Vec<u8>> {
     let mut arg = OsString::from(staged_side);
+    // A path in a tree is always `/`-separated, also on Windows.
+    #[cfg(windows)]
+    arg.push(spec.to_string_lossy().replace('\\', "/"));
+    #[cfg(not(windows))]
     arg.push(spec.as_os_str());
     command(root).arg("show").arg(arg).output().ok().filter(|o| o.status.success()).map(|o| o.stdout)
 }
@@ -1349,7 +1357,7 @@ fn parse_blame(bytes: &[u8]) -> (Vec<Commit>, Vec<Option<usize>>) {
 /// for an ignored file.
 pub fn file_info(file: &Path) -> Option<FileInfo> {
     // Git reports the top level with symlinks resolved.
-    let file = &std::fs::canonicalize(file).ok()?;
+    let file = &dunce::canonicalize(file).ok()?;
     let folder = file.parent()?;
     let top = run(folder, &["rev-parse", "--show-toplevel"]).ok()?;
     let root = path(top.trim_ascii_end());
@@ -1377,7 +1385,7 @@ pub fn file_info(file: &Path) -> Option<FileInfo> {
 pub fn blame_text(file: &Path, text: &str) -> Option<FileInfo> {
     use std::io::Write;
     // The file may be gone, as one a diff deletes, but its folder usually isn't.
-    let folder = std::fs::canonicalize(file.parent()?).ok()?;
+    let folder = dunce::canonicalize(file.parent()?).ok()?;
     let top = run(&folder, &["rev-parse", "--show-toplevel"]).ok()?;
     let root = path(top.trim_ascii_end());
     let relative = folder.join(file.file_name()?);
@@ -2033,7 +2041,7 @@ fn discard(root: &Path, entries: &[Entry], staged: bool) -> Result<(), String> {
     for path in trash {
         let file = root.join(&path);
         if file.symlink_metadata().is_ok() {
-            crate::trash::trash(&file).map_err(|e| format!("Couldn't move {} to the Trash: {e}", path.display()))?;
+            crate::trash::trash(&file).map_err(|e| format!("Couldn't move {} to the {}: {e}", path.display(), crate::platform::TRASH))?;
         }
     }
     Ok(())
@@ -2110,7 +2118,7 @@ pub fn remote_link(file: &Path, lines: Option<(usize, usize)>, permalink: bool) 
     let dir = if file.is_dir() { file } else { file.parent().ok_or("No folder.")? };
     let text = |root: &Path, args: &[&str]| run(root, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned());
     let root = PathBuf::from(text(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| "Not in a Git repository.")?);
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let canonical = |p: &Path| dunce::canonicalize(&p).unwrap_or_else(|_| p.to_path_buf());
     let relative = canonical(file)
         .strip_prefix(canonical(&root))
         .map_err(|_| "Outside the repository.")?
@@ -2180,6 +2188,8 @@ mod tests {
             run(&root, &["config", "user.name", "Test"]).unwrap();
             run(&root, &["config", "user.email", "test@example.com"]).unwrap();
             run(&root, &["config", "commit.gpgsign", "false"]).unwrap();
+            // Git for Windows checks out with CRLF by default; the tests compare text as written.
+            run(&root, &["config", "core.autocrlf", "false"]).unwrap();
             Self(root)
         }
         fn write(&self, name: &str, text: &str) {
@@ -2338,7 +2348,9 @@ mod tests {
     #[test]
     fn unborn_unstage_literal_paths_and_rename() {
         let r = Repo::new();
-        let name = ":(glob)* space\nfile";
+        // Pathspec magic and glob characters, taken literally. Windows allows
+        // no `:`, `*` or newline in a name, but brackets are a glob too.
+        let name = if cfg!(windows) { "[a] (glob) space file" } else { ":(glob)* space\nfile" };
         r.write(name, "hello\n");
         r.write("other", "untouched\n");
         r.stage(name);

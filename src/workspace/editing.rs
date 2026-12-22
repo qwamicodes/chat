@@ -321,6 +321,18 @@ impl Workspace {
         Duration::from_millis(self.settings.save_delay_ms.unwrap_or(preferences::DEFAULT_SAVE_DELAY).clamp(100, 60_000))
     }
 
+    /// Wrap long lines in every open editor, or stop, and keep the choice.
+    pub(super) fn toggle_word_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wrap = !self.settings.word_wrap;
+        self.settings.word_wrap = wrap;
+        let _ = self.settings.save();
+        for edit in self.edits.values() {
+            edit.input.update(cx, |s, cx| s.set_soft_wrap(wrap, window, cx));
+        }
+        cx.set_menus(crate::app_menus(wrap));
+        cx.notify();
+    }
+
     /// Whether `path` is open in an editor.
     pub(super) fn editing(&self, path: &Path) -> bool {
         self.edits.contains_key(path)
@@ -342,9 +354,10 @@ impl Workspace {
             let text = file.text.clone();
             let language = syntax::language(&path.to_string_lossy()).unwrap_or("text");
             let tab = TabSize { tab_size: syntax::tab_width(), hard_tabs: hard_tabs(&text) };
+            let wrap = self.settings.word_wrap;
             let mut hooks = None;
             let input = cx.new(|cx| {
-                let mut state = EditorState::new(window, cx).language(language).line_number(true).folding(false).tab_size(tab).soft_wrap(false);
+                let mut state = EditorState::new(window, cx).language(language).line_number(true).folding(false).tab_size(tab).soft_wrap(wrap);
                 state.set_value(text.clone(), window, cx);
                 hooks = Some(Hooks::new(&mut state, cx));
                 state
@@ -707,7 +720,7 @@ impl Workspace {
                         .text_size(px(crate::theme::scaled_ui(12.)))
                         .text_color(rgb(colors.muted))
                         .child(div().size(px(7.)).rounded_full().bg(rgb(colors.amber)))
-                        .child(if manual { "Unsaved · ⌘ S" } else { "Unsaved" }),
+                        .child(if manual { chat_core::text!("Unsaved · {}", keys("secondary-s")) } else { "Unsaved" }),
                 )
                 .child(
                     Button::new("revert-edit")
@@ -968,7 +981,7 @@ impl Workspace {
             };
             let (m, point, clicks) = (mouse.modifiers, mouse.position, mouse.click_count);
             let (taken, kind) = match mouse.kind {
-                TextMouseKind::Down(MouseButton::Left) if m.platform && !(m.alt || m.control) => (true, mouse.kind),
+                TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) && !(m.alt || (if cfg!(target_os = "macos") { m.control } else { m.platform })) => (true, mouse.kind),
                 TextMouseKind::Down(MouseButton::Right) => (true, mouse.kind),
                 TextMouseKind::Down(MouseButton::Left) => (false, mouse.kind),
                 TextMouseKind::Move => (false, mouse.kind),
@@ -977,8 +990,8 @@ impl Workspace {
             let path = path.clone();
             window.defer(cx, move |window, cx| {
                 ws.update(cx, |s, cx| match kind {
-                    TextMouseKind::Down(MouseButton::Left) if m.platform && m.shift => s.find_references_at(source, row, &line, Some(at), point, window, cx),
-                    TextMouseKind::Down(MouseButton::Left) if m.platform => s.go_to_definition_at(source, row, &line, Some(at), point, window, cx),
+                    TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) && m.shift => s.find_references_at(source, row, &line, Some(at), point, window, cx),
+                    TextMouseKind::Down(MouseButton::Left) if m.secondary(cx) => s.go_to_definition_at(source, row, &line, Some(at), point, window, cx),
                     TextMouseKind::Down(MouseButton::Left) => {
                         s.line_selection = None;
                         s.place_cursor(&source, row, cx);
@@ -997,7 +1010,7 @@ impl Workspace {
                             s.code_hover = Some((path.clone(), row));
                             cx.notify();
                         }
-                        s.hover_code(&source, row, &line, Some(at), m.platform, point, cx);
+                        s.hover_code(&source, row, &line, Some(at), m.secondary(cx), point, cx);
                     }
                 });
             });
